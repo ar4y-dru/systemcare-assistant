@@ -1,0 +1,10 @@
+* text=auto eol=lf
+*.png binary
+*.pdf binary
+
+# Keep the first release's build inputs byte-for-byte, including embedded Tcl.
+/.dockerignore -text
+/Cargo.lock -text
+/Cargo.toml -text
+/Dockerfile -text
+/src/** -text

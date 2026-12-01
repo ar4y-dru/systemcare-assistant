@@ -1,0 +1,434 @@
+use serde_json::{json, Value};
+use std::env;
+use std::fs::{self, DirBuilder, OpenOptions};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::os::fd::OwnedFd;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode, Stdio};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const METADATA: &str = "@systemcare:report:";
+const STAGES: &str = "@systemcare:stages:";
+
+pub(crate) fn state_directory() -> io::Result<PathBuf> {
+    let base = env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state")))
+        .filter(|path| path.is_absolute())
+        .ok_or_else(|| {
+            io::Error::other("Укажите абсолютный XDG_STATE_HOME или HOME для сохранения отчётов.")
+        })?;
+    Ok(base.join("systemcare"))
+}
+
+fn directory() -> io::Result<PathBuf> {
+    Ok(state_directory()?.join("reports"))
+}
+
+pub fn record_full(scheduled: bool) -> io::Result<ExitCode> {
+    let dir = directory()?;
+    DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(io::Error::other)?;
+    let id = format!("{}-{}", timestamp.as_millis(), std::process::id());
+    let partial = dir.join(format!("{id}.partial"));
+    let mut report = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&partial)?;
+    if env::var_os("SYSTEMCARE_GUI_JOB").is_some() {
+        println!("@systemcare:partial:{id}");
+        io::stdout().flush()?;
+    }
+    let (input, output) = UnixStream::pair()?;
+    let stdout: OwnedFd = output.try_clone()?.into();
+    let stderr: OwnedFd = output.into();
+    let mut child = Command::new(env::current_exe()?)
+        .arg("full")
+        .env_remove("SYSTEMCARE_GUI_JOB")
+        .env("SYSTEMCARE_RECORD_STAGES", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(stdout))
+        .stderr(Stdio::from(stderr))
+        .spawn()?;
+    let mut console = io::stdout().lock();
+    let mut reader = BufReader::new(input);
+    let mut chunk = Vec::new();
+    let mut write_error = None;
+    let mut issues = Vec::new();
+    while reader.read_until(b'\n', &mut chunk)? != 0 {
+        if let Some(data) = chunk.strip_prefix(STAGES.as_bytes()) {
+            if let Ok(stages) = serde_json::from_slice::<Vec<String>>(data) {
+                issues = stages;
+                chunk.clear();
+                continue;
+            }
+        }
+        if write_error.is_none() {
+            if let Err(error) = report.write_all(&chunk) {
+                write_error = Some(error);
+            }
+        }
+        // A closed console should not stop an explicitly requested report.
+        let _ = console.write_all(&chunk);
+        let _ = console.flush();
+        chunk.clear();
+    }
+    let status = child.wait()?;
+    if let Some(error) = write_error {
+        return Err(error);
+    }
+    writeln!(report, "\nКод завершения: {status}")?;
+    let result = match status.code() {
+        Some(0) => "complete",
+        Some(1) if !issues.is_empty() => "findings",
+        Some(3) => "partial",
+        _ => "error",
+    };
+    if result == "error" && issues.is_empty() {
+        issues.push("Диагностика завершилась с ошибкой.".into());
+    }
+    let metadata = json!({
+        "origin": if scheduled { "scheduled" } else { "manual" },
+        "status": result, "exit_code": status.code(), "issues": issues
+    });
+    writeln!(report, "{METADATA}{metadata}")?;
+    report.sync_all()?;
+    let finished = dir.join(format!("{id}.txt"));
+    fs::hard_link(&partial, &finished)?;
+    fs::remove_file(partial)?;
+    let _ = writeln!(console, "Отчёт сохранён: {}", finished.display());
+    if scheduled && notifications_enabled().unwrap_or(false) {
+        let previous = ids(&dir)?
+            .into_iter()
+            .filter(|other| *other < id)
+            .find_map(|other| {
+                read_metadata(&dir, &other)
+                    .ok()
+                    .filter(|data| data["origin"] == "scheduled")
+            });
+        let prior = previous.as_ref().and_then(|data| data["issues"].as_array());
+        let new = issues
+            .iter()
+            .filter(|issue| {
+                !prior.is_some_and(|old| old.iter().any(|entry| entry.as_str() == Some(issue)))
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        if !new.is_empty() {
+            let _ = notify(&format!("{}\nОтчёт {}", new.join("\n"), id));
+        }
+    }
+    Ok(ExitCode::from(
+        status
+            .code()
+            .and_then(|code| u8::try_from(code).ok())
+            .unwrap_or(1),
+    ))
+}
+
+fn report_id(value: &str) -> bool {
+    let Some((time, pid)) = value.split_once('-') else {
+        return false;
+    };
+    !time.is_empty()
+        && !pid.is_empty()
+        && time
+            .bytes()
+            .chain(pid.bytes())
+            .all(|byte| byte.is_ascii_digit())
+}
+
+fn ids(dir: &Path) -> io::Result<Vec<String>> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let mut ids = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        if !entry.file_type()?.is_file() {
+            continue;
+        }
+        let name = entry.file_name();
+        if let Some(id) = Path::new(&name)
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .filter(|id| {
+                Path::new(&name).extension().is_some_and(|ext| ext == "txt") && report_id(id)
+            })
+        {
+            ids.push(id.to_owned());
+        }
+    }
+    ids.sort_unstable_by(|a, b| b.cmp(a));
+    Ok(ids)
+}
+
+pub fn list(plain: bool) -> io::Result<()> {
+    let dir = directory()?;
+    let ids = ids(&dir)?;
+    if plain {
+        for id in ids {
+            println!("{id}");
+        }
+        return Ok(());
+    }
+    println!("Папка отчётов: {}", dir.display());
+    if ids.is_empty() {
+        println!("Сохранённых отчётов пока нет.");
+    } else {
+        for id in ids {
+            println!("{id}");
+        }
+        println!("Для просмотра используйте systemcare reports ID.");
+    }
+    Ok(())
+}
+
+pub fn show(id: &str) -> io::Result<()> {
+    if !report_id(id) {
+        return Err(io::Error::other(
+            "Неверный идентификатор отчёта. Используйте systemcare reports.",
+        ));
+    }
+    let file = open_report(&directory()?, id)?;
+    let mut reader = BufReader::new(file);
+    let mut chunk = Vec::new();
+    let mut output = io::stdout().lock();
+    while reader.read_until(b'\n', &mut chunk)? != 0 {
+        if !chunk.starts_with(METADATA.as_bytes()) {
+            output.write_all(&chunk)?;
+        }
+        chunk.clear();
+    }
+    Ok(())
+}
+
+fn open_report(dir: &Path, id: &str) -> io::Result<fs::File> {
+    let path = dir.join(format!("{id}.txt"));
+    // O_NOFOLLOW rejects symlinks; O_NONBLOCK prevents blocking on a substituted FIFO.
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(0o400000 | 0o4000)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("Отчёт должен быть обычным файлом."));
+    }
+    Ok(file)
+}
+
+fn read_metadata(dir: &Path, id: &str) -> io::Result<Value> {
+    let mut file = open_report(dir, id)?;
+    let len = file.metadata()?.len();
+    file.seek(SeekFrom::Start(len.saturating_sub(8192)))?;
+    let mut tail = Vec::new();
+    file.take(8192).read_to_end(&mut tail)?;
+    let tail = String::from_utf8_lossy(&tail);
+    for line in tail.lines().rev() {
+        if let Some(raw) = line.strip_prefix(METADATA) {
+            if let Ok(data) = serde_json::from_str::<Value>(raw) {
+                return Ok(data);
+            }
+        }
+        let status = match line {
+            "Проверка отменена. Отчёт частичный." => "cancelled",
+            "Код завершения: exit status: 0" => "complete",
+            "Код завершения: exit status: 1" => "findings",
+            "Код завершения: exit status: 3" => "partial",
+            other if other.starts_with("Код завершения: ") => "error",
+            _ => continue,
+        };
+        return Ok(json!({"origin": "unknown", "status": status}));
+    }
+    Ok(json!({"origin": "unknown", "status": "unknown"}))
+}
+
+pub(crate) fn last_status() -> io::Result<Value> {
+    let dir = directory()?;
+    let Some(id) = ids(&dir)?.into_iter().next() else {
+        return Ok(Value::Null);
+    };
+    let data = read_metadata(&dir, &id)?;
+    Ok(json!({
+        "status": data["status"], "issues": data["issues"],
+        "started_unix_ms": id.split_once('-').and_then(|(time, _)| time.parse::<u64>().ok())
+    }))
+}
+
+pub(crate) fn status_label(status: &str) -> &str {
+    match status {
+        "complete" => "завершена",
+        "findings" => "есть замечания",
+        "partial" => "выполнена частично",
+        "cancelled" => "отменена",
+        "error" => "ошибка",
+        _ => "статус неизвестен",
+    }
+}
+
+pub fn history(rows: bool, json_format: bool) -> io::Result<()> {
+    let dir = directory()?;
+    let reports = ids(&dir)?
+        .into_iter()
+        .map(|id| {
+            let mut data = read_metadata(&dir, &id)
+                .unwrap_or_else(|_| json!({"origin": "unknown", "status": "unknown"}));
+            let started = id
+                .split_once('-')
+                .and_then(|(time, _)| time.parse::<u64>().ok());
+            if !data.is_object() {
+                data = json!({"origin": "unknown", "status": "unknown"});
+            }
+            data["id"] = json!(id);
+            data["started_unix_ms"] = json!(started);
+            data["path"] = json!(dir.join(format!("{id}.txt")).to_string_lossy());
+            data
+        })
+        .collect::<Vec<_>>();
+    if json_format {
+        return crate::write_json(&json!({"schema_version": 1, "reports": reports}));
+    }
+    if reports.is_empty() && !rows {
+        println!("Сохранённых отчётов пока нет.");
+    }
+    for report in reports {
+        let field = |key: &str| report[key].as_str().unwrap_or("unknown");
+        if rows {
+            println!("{}\t{}\t{}", field("id"), field("status"), field("origin"));
+        } else {
+            let date = report["started_unix_ms"]
+                .as_i64()
+                .and_then(chrono::DateTime::from_timestamp_millis)
+                .map(|date| date.format("%Y-%m-%d %H:%M:%S UTC").to_string());
+            let origin = if field("origin") == "scheduled" {
+                "  ·  По расписанию"
+            } else {
+                ""
+            };
+            println!(
+                "{}  ·  {}{origin}  ·  {}",
+                date.as_deref().unwrap_or_else(|| field("id")),
+                status_label(field("status")),
+                field("path")
+            );
+        }
+    }
+    Ok(())
+}
+
+fn notifications_enabled() -> io::Result<bool> {
+    let enabled = state_directory()?.join("notifications");
+    match fs::symlink_metadata(enabled) {
+        Ok(meta) => Ok(meta.is_file()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+pub fn notifications(args: &[&str]) -> io::Result<()> {
+    let dir = state_directory()?;
+    let path = dir.join("notifications");
+    match args {
+        ["on"] => {
+            DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(path)
+            {
+                Ok(_) => (),
+                Err(error)
+                    if error.kind() == io::ErrorKind::AlreadyExists && notifications_enabled()? =>
+                {
+                    ()
+                }
+                Err(error) => return Err(error),
+            }
+            if crate::system_tool("notify-send").is_none() {
+                eprintln!("Для показа уведомлений установите notify-send (обычно пакет libnotify-bin или libnotify).");
+            }
+        }
+        ["off"] => match fs::remove_file(path) {
+            Ok(()) => (),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error),
+        },
+        [] | ["status"] => (),
+        _ => {
+            return Err(io::Error::other(
+                "systemcare reports --notifications [on|off|status]",
+            ))
+        }
+    }
+    println!(
+        "{}",
+        if notifications_enabled()? {
+            "on"
+        } else {
+            "off"
+        }
+    );
+    Ok(())
+}
+
+fn notify(message: &str) -> io::Result<()> {
+    let tool = crate::system_tool("notify-send")
+        .ok_or_else(|| io::Error::other("notify-send недоступен."))?;
+    let mut command = Command::new(tool);
+    if env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none() {
+        let uid = fs::metadata("/proc/self")?;
+        use std::os::unix::fs::MetadataExt;
+        let bus = format!("/run/user/{}/bus", uid.uid());
+        if !Path::new(&bus).exists() {
+            return Ok(());
+        }
+        command.env("DBUS_SESSION_BUS_ADDRESS", format!("unix:path={bus}"));
+    }
+    command
+        .args([
+            "--app-name=SystemCare",
+            "--",
+            "Фоновая диагностика SystemCare",
+            message,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()?;
+    Ok(())
+}
+
+pub fn finish_cancelled(id: &str) -> io::Result<()> {
+    if !report_id(id) {
+        return Err(io::Error::other(
+            "Неверный идентификатор частичного отчёта.",
+        ));
+    }
+    let dir = directory()?;
+    let partial = dir.join(format!("{id}.partial"));
+    let mut file = OpenOptions::new()
+        .append(true)
+        .custom_flags(0o400000 | 0o4000)
+        .open(&partial)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other(
+            "Частичный отчёт должен быть обычным файлом.",
+        ));
+    }
+    writeln!(file, "\nПроверка отменена. Отчёт частичный.")?;
+    let metadata = json!({"origin": "manual", "status": "cancelled"});
+    writeln!(file, "{METADATA}{metadata}")?;
+    file.sync_all()?;
+    fs::hard_link(&partial, dir.join(format!("{id}.txt")))?;
+    fs::remove_file(partial)?;
+    println!("Частичный отчёт сохранён.");
+    Ok(())
+}

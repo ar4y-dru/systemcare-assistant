@@ -1,0 +1,5 @@
+FROM systemcare-desktop-test:design
+USER root
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends gnome-shell mutter gnome-session sway xwayland wayland-utils python3 libgl1-mesa-dri && rm -rf /var/lib/apt/lists/*
+USER tester
+

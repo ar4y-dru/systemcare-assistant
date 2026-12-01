@@ -1,0 +1,84 @@
+# SystemCareAssistant
+
+Консольная утилита и графический интерфейс для диагностики Linux: батарея,
+SMART накопителей, оперативная память, целостность пакетов и события ядра.
+Проверки можно запускать по расписанию и сохранять в историю отчётов.
+
+- [Скачать сборку для Linux x86_64](https://github.com/ar4y-dru/systemcare-assistant/releases)
+- [Руководство пользователя (PDF)](SystemCareAssistant-UserGuide-RU.pdf)
+- [История изменений](CHANGELOG.md)
+- [Сообщить об ошибке или предложить улучшение](https://github.com/ar4y-dru/systemcare-assistant/issues/new/choose)
+- [Задать вопрос или оставить отзыв](https://github.com/ar4y-dru/systemcare-assistant/discussions)
+
+В замечаниях указывайте версию программы, дистрибутив и шаги воспроизведения.
+Не прикладывайте пароли, ключи, серийные номера, IP-адреса и полные журналы диагностики.
+
+
+## Запуск на Linux x86_64
+
+Архив `systemcare-linux-x86_64.zip` содержит один исполняемый файл `systemcare`.
+Распакуйте архив в отдельную папку с сохранением Unix-прав (проверено с `bsdtar` на Arch):
+
+```sh
+bsdtar -xf systemcare-linux-x86_64.zip
+./systemcare --help
+./systemcare gui
+```
+
+Для `gui` нужны Tcl/Tk (`wish`) и сессия X11 или XWayland. Команды в терминале
+работают без Tk. Запускайте интерфейс из своей графической сессии, без `sudo`.
+В узком или низком окне команды находятся в меню «Проверки», экспорт остаётся
+отдельной кнопкой, а `Ctrl+F` открывает поиск по журналу.
+
+## Сборка и проверки
+
+Из корня проекта в PowerShell с Docker и Python 3 (архив сначала собираем отдельно
+от опубликованного файла):
+
+```powershell
+docker build --platform linux/amd64 --target binary --output type=local,dest=target/staging .
+python scripts/package-linux-zip.py target/staging/systemcare target/staging/systemcare-linux-x86_64.zip
+.\tests\matrix.ps1 -Output target/staging -ReuseBinary
+```
+
+Сборка включает `cargo test --locked`. CLI-матрица запускает бинарник на Arch,
+Debian, Ubuntu, Fedora, openSUSE и Alpine. Скрипт упаковки сохраняет права `0755`
+и создаёт одинаковый ZIP при повторной упаковке того же бинарника в той же среде.
+
+Для регрессии интерфейса на Linux используйте изолированный Xvfb с Xauthority.
+Тест запускает собранный `systemcare gui` в локалях `C` и `C.utf8`, проверяет
+компоновку при `227×303`, переход в широкий режим, команды меню, поиск, фильтр
+и сохранение журнала. Для PNG-снимков можно задать `SYSTEMCARE_TK_CAPTURE=import`.
+
+```sh
+mkdir -p target/tk-smoke
+xvfb-run -a -s '-screen 0 1440x900x24 -dpi 96' \
+  sh tests/tk-layout-smoke.sh target/staging/systemcare target/tk-smoke
+```
+
+## Проверка очистки и расписаний перед релизом
+
+Запускайте её только в одноразовой QEMU-ВМ. Тест создаёт виртуальные диски,
+устанавливает в госте три тестовых пакета и проверяет, что предпросмотр и отмена
+не меняют список пакетов, а подтверждение удаляет только выбранный пакет.
+Затем он проверяет запуск отчётов по cron и пользовательскому systemd и удаляет
+созданные расписания. Оба монтирования данных хоста — только для чтения:
+
+```powershell
+docker build -f tests/Dockerfile.vm -t systemcare-test-vm:trixie tests
+$binary = (Resolve-Path -LiteralPath 'target/staging/systemcare').Path
+$tests = (Resolve-Path -LiteralPath 'tests').Path
+docker run --rm --network none -e VM_MODE=release `
+  --mount "type=bind,source=$binary,target=/build/systemcare,readonly" `
+  --mount "type=bind,source=$tests,target=/tests,readonly" `
+  systemcare-test-vm:trixie /bin/sh /tests/vm-run.sh
+```
+
+## Совместимость: проверено и в планах
+
+На физическом Arch-ноутбуке для 0.1.0 проверены физическая батарея, NVMe SMART,
+один короткий проход `memtester`, сохранение и повторное открытие полного отчёта.
+
+- [ ] Повторить проверку компактного окна и экспорта в пользовательской сессии Hyprland.
+      Предыдущая сборка от 27.11.2026 проверена на Xvfb и на Arch/Sway с XWayland при 200%.
+- [ ] Сверить SMART с `smartctl` на физическом SATA-накопителе, когда он будет доступен.

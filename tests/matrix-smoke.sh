@@ -1,0 +1,23 @@
+#!/bin/sh
+set -eu
+export XDG_STATE_HOME
+XDG_STATE_HOME=$(mktemp -d)
+/systemcare --help >/tmp/systemcare-help
+grep -q 'cleanup --preview' /tmp/systemcare-help
+/systemcare reports --history --json >/tmp/systemcare-history.json
+grep -Fq '"reports": []' /tmp/systemcare-history.json
+/systemcare reports --notifications on >/tmp/notify-mode
+grep -xq on /tmp/notify-mode
+/systemcare reports --notifications off >/tmp/notify-mode
+grep -xq off /tmp/notify-mode
+/systemcare health --json >/tmp/health.json
+grep -q '"devices":' /tmp/health.json
+/systemcare boot --json >/tmp/boot.json
+grep -q '"failed_services":' /tmp/boot.json
+/systemcare support --json >/tmp/support.json
+grep -q '"last_diagnostics":' /tmp/support.json
+if grep -q '"boot_errors":' /tmp/support.json; then exit 1; fi
+/systemcare support --json --boot-errors >/tmp/support-errors.json
+grep -q '"boot_errors":' /tmp/support-errors.json
+if /systemcare cleanup --preview --json --invalid >/dev/null 2>&1; then exit 1; fi
+printf 'CLI_MATRIX_PASS\n'

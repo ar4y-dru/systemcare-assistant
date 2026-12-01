@@ -1,0 +1,11 @@
+FROM archlinux:base AS kernel
+RUN pacman -Syu --noconfirm --needed linux mkinitcpio && pacman -Scc --noconfirm
+RUN set -eu; \
+    for directory in /usr/lib/modules/*; do if [ -f "$directory/vmlinuz" ]; then release=${directory##*/}; cp "$directory/vmlinuz" /systemcare-kernel; fi; done; \
+    printf '\nMODULES=(virtio_pci virtio_blk ext4)\n' >>/etc/mkinitcpio.conf; \
+    mkinitcpio -k "$release" -g /systemcare-initrd
+
+FROM systemcare-test-vm:trixie
+COPY --from=kernel /usr/lib/modules/ /guest/usr/lib/modules/
+COPY --from=kernel /systemcare-kernel /guest/boot/systemcare-kernel
+COPY --from=kernel /systemcare-initrd /guest/boot/systemcare-initrd

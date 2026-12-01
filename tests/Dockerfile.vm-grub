@@ -1,0 +1,4 @@
+FROM systemcare-test-vm:kernels
+RUN apt-get update && apt-get install -y --no-install-recommends fdisk && \
+    chroot /guest apt-get update && \
+    chroot /guest env DEBIAN_FRONTEND=noninteractive apt-get install --no-install-recommends -y grub-pc-bin grub2-common

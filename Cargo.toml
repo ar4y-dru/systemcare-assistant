@@ -1,0 +1,12 @@
+[package]
+name = "systemcare"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+serde_json = "1"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+gtk = { package = "gtk4", version = "0.9", optional = true }
+
+[features]
+wayland = ["dep:gtk"]

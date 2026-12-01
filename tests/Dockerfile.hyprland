@@ -1,0 +1,5 @@
+FROM archlinux:base
+RUN pacman -Syu --noconfirm --needed hyprland sway xorg-xwayland tk tcl inter-font ttf-dejavu imagemagick xdotool xorg-xprop xorg-xauth xorg-xdpyinfo wayland-utils dbus procps-ng && pacman -Scc --noconfirm
+RUN setcap -r /usr/bin/sway && useradd -m tester && install -d -m 1777 /tmp/.X11-unix
+USER tester
+ENV LANG=C.UTF-8

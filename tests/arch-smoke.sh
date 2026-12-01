@@ -1,0 +1,74 @@
+#!/bin/sh
+# Read-only system checks; application state and logs stay in the supplied directory.
+set -eu
+binary=$(realpath "$1")
+output=$(realpath "$2")
+test -x "$binary"
+test -d "$output"
+test "$(id -u)" -ne 0
+export XDG_STATE_HOME="$output/state"
+export XDG_CONFIG_HOME="$output/config"
+mkdir -p "$XDG_STATE_HOME" "$XDG_CONFIG_HOME"
+pacman -Q >"$output/packages-before.txt"
+: >"$output/results.tsv"
+
+check() {
+    label=$1
+    allowed=$2
+    shift 2
+    code=0
+    timeout 180 "$binary" "$@" >"$output/$label.txt" 2>"$output/$label.stderr" || code=$?
+    printf '%s\t%s\n' "$label" "$code" >>"$output/results.tsv"
+    case ",$allowed," in
+        *",$code,"*) ;;
+        *) cat "$output/$label.stderr" >&2; exit 1 ;;
+    esac
+}
+
+check help 0 --help
+check battery 0 battery
+check quick 0,3 check
+check health 0 health --json
+check boot 0 boot --json
+check support 0 support --json
+check support-errors 0 support --json --failed-services --boot-errors
+check filesystem 0,1,3 filesystem
+check integrity 0,1,3 integrity bash
+check kernel 0,1 kernel
+check candidates 0 cleanup --candidates
+check full 0,1,3 full --save
+check history 0 reports --history --json
+check ids 0 reports --ids
+report_id=$(head -n 1 "$output/ids.txt")
+test -n "$report_id"
+check saved-report 0 reports "$report_id"
+check notifications 0 reports --notifications status
+check dependency-memory 0 dependency-plan memtester
+check dependency-smart 0 dependency-plan smartctl
+check schedule-list 0 schedule --systemd list
+check invalid-option 2 --invalid
+check invalid-cleanup 1 cleanup --preview --json --invalid
+
+python3 - "$output" <<'PY'
+import json
+import pathlib
+import sys
+
+out = pathlib.Path(sys.argv[1])
+load = lambda name: json.loads((out / (name + ".txt")).read_text())
+assert "devices" in load("health")
+assert "failed_services" in load("boot")
+support = load("support")
+assert "last_diagnostics" in support
+assert "boot_errors" not in support
+assert "boot_errors" in load("support-errors")
+history = load("history")["reports"]
+assert len(history) == 1, history
+assert "@systemcare:" not in (out / "saved-report.txt").read_text()
+assert "=== Итоги ===" in (out / "saved-report.txt").read_text()
+PY
+
+pacman -Q >"$output/packages-after.txt"
+cmp "$output/packages-before.txt" "$output/packages-after.txt"
+cat "$output/results.tsv"
+printf 'ARCH_CLI_SMOKE_PASS\n'

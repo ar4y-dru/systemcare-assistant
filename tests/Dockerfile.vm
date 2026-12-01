@@ -1,0 +1,8 @@
+FROM debian:trixie-slim AS guest
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install --no-install-recommends -y linux-image-amd64 systemd-sysv dbus dbus-user-session cron btrfs-progs xfsprogs e2fsprogs python3 && rm -rf /var/lib/apt/lists/*
+RUN useradd -m tester
+FROM debian:trixie-slim
+RUN apt-get update && apt-get install --no-install-recommends -y qemu-system-x86 e2fsprogs && rm -rf /var/lib/apt/lists/*
+COPY --from=guest / /guest/
+
+

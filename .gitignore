@@ -1,0 +1,11 @@
+/target/
+/.codex/
+/.vs/
+.env
+.env.*
+!.env.example
+*.log
+*.zip
+*.pem
+*.key
+__pycache__/

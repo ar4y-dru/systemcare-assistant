@@ -1,0 +1,31 @@
+FROM rust:1.85.1-slim-bookworm AS build
+WORKDIR /build
+RUN target="$(rustc -vV | sed -n 's/^host: \(.*\)-gnu$/\1-musl/p')" && rustup target add "$target"
+COPY Cargo.toml Cargo.lock ./
+COPY src ./src
+RUN --mount=type=cache,target=/usr/local/cargo/registry set -eu; \
+    target="$(rustc -vV | sed -n 's/^host: \(.*\)-gnu$/\1-musl/p')"; \
+    cargo test --locked; \
+    cargo build --release --locked --target "$target"; \
+    cp "target/$target/release/systemcare" /systemcare
+
+FROM scratch AS binary
+COPY --from=build /systemcare /systemcare
+
+FROM rust:1.85.1-slim-bookworm AS wayland-build
+RUN apt-get update && apt-get install -y --no-install-recommends libgtk-4-dev pkg-config && rm -rf /var/lib/apt/lists/*
+WORKDIR /build
+COPY Cargo.toml Cargo.lock ./
+COPY src ./src
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,id=systemcare-wayland-target,target=/build/target \
+    cargo build --locked --features wayland && cp target/debug/systemcare /systemcare
+
+FROM scratch AS wayland-binary
+COPY --from=wayland-build /systemcare /systemcare
+
+FROM debian:bookworm-slim
+COPY --from=binary /systemcare /usr/local/bin/systemcare
+USER 65534:65534
+ENTRYPOINT ["/usr/local/bin/systemcare"]
+CMD ["check"]

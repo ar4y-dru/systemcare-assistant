@@ -1,0 +1,262 @@
+#!/bin/sh
+set -eu
+cp /build/systemcare /tmp/systemcare
+chmod 755 /tmp/systemcare
+/tmp/systemcare --help | grep -q 'smart --install'
+/tmp/systemcare battery
+if [ "${XDG_SESSION_TYPE:-x11}" = wayland ]; then
+  if message=$(env -u DISPLAY /tmp/systemcare gui 2>&1); then
+    echo "GUI unexpectedly started without XWayland"
+    exit 1
+  fi
+  printf '%s\n' "$message" | grep -q XWayland
+fi
+/tmp/systemcare gui >/tmp/gui.log 2>&1 &
+active=false
+for attempt in $(seq 1 15); do
+  window=$(xdotool search --onlyvisible --name '^SystemCareAssistant$' | head -n 1)
+  if [ -n "$window" ]; then
+    active=true
+    break
+  fi
+  sleep 1
+done
+if ! "$active"; then cat /tmp/gui.log; exit 1; fi
+
+wish /dev/stdin <<'TCL'
+proc assert {condition message} {
+    if {!$condition} {error $message}
+}
+proc exercise {} {
+    wm withdraw .
+    set app ""
+    foreach name [winfo interps] {
+        if {![catch {send $name {wm title .}} title] && $title eq "SystemCareAssistant"} {
+            set app $name
+            break
+        }
+    }
+    assert [expr {$app ne ""}] "Tk application did not respond"
+    set dimensions [open /tmp/systemcare-minimum w]
+    puts $dimensions [send $app {wm minsize .}]
+    close $dimensions
+    set label [send $app {.body.title cget -text}]
+    assert [expr {$label eq "Диагностика системы"}] "Incorrect Cyrillic text"
+    foreach {button command} {
+        battery {battery} check {check} smart {smart} events {events 24} kernel {kernel} terminal {--help}
+    } {
+        send $app [list .nav.$button invoke]
+        for {set i 0} {$i < 100} {incr i} {
+            if {![send $app {.nav.check instate disabled}]} break
+            after 50
+        }
+        assert [expr {$i < 100}] "Command timed out: $command"
+        set report [send $app {.body.report.text get 1.0 end}]
+        assert [expr {[string first "\$ systemcare $command" $report] >= 0}] "Missing output: $command"
+    }
+    if {[info exists ::env(DIAGNOSTICS_FIXTURES)]} {
+        send $app {.body.bar.more invoke; .checks.filesystem invoke}
+        for {set i 0} {$i < 200} {incr i} {
+            if {![send $app {.body.bar.more instate disabled}]} break
+            after 50
+        }
+        set files [send $app {.body.report.text get 1.0 end}]
+        assert [expr {[string first "Корневая файловая система:" $files] >= 0}] "Missing filesystem report"
+        send $app {.body.bar.more invoke; .checks.full invoke}
+        for {set i 0} {$i < 400} {incr i} {
+            if {![send $app {.body.bar.more instate disabled}]} break
+            after 50
+        }
+        set saved [send $app {.body.report.text get 1.0 end}]
+        assert [expr {[string first "Отчёт сохранён:" $saved] >= 0}] "Full report was not saved"
+        send $app {.body.bar.more invoke; .checks.reports invoke}
+        assert [expr {[send $app {.archive.panel.options current}] >= 0}] "Report archive is empty"
+        send $app {.archive.panel.show invoke}
+        for {set i 0} {$i < 200} {incr i} {
+            if {![send $app {.body.bar.more instate disabled}]} break
+            after 50
+        }
+        set history [send $app {.body.report.text get 1.0 end}]
+        assert [expr {[string first "Код завершения:" $history] >= 0}] "Saved report was not opened"
+        send $app {appendReport "private-test-journal-entry"; .body.bar.more invoke; .checks.support invoke}
+        assert [expr {[send $app {set supportErrors}] == 0}] "Sensitive logs are selected by default"
+        send $app {.support.preview invoke}
+        for {set i 0} {$i < 200} {incr i} {
+            if {[send $app {.supportPreview.save instate !disabled}]} break
+            after 50
+        }
+        set bundle [send $app {.supportPreview.report.value get 1.0 end-1c}]
+        assert [expr {[string first "Отчёт для поддержки" $bundle] >= 0}] "Support preview was not opened"
+        assert [expr {[string first "Ошибки текущей загрузки" $bundle] < 0}] "Unexpected boot logs in support preview"
+        assert [expr {[string first "private-test-journal-entry" $bundle] < 0}] "Support preview contains unrelated journal data"
+        send $app {
+            rename tk_getSaveFile originalGetSaveFile
+            proc tk_getSaveFile {args} {return /tmp/systemcare-support-export.txt}
+            .supportPreview.save invoke
+            rename tk_getSaveFile {}
+            rename originalGetSaveFile tk_getSaveFile
+            destroy .supportPreview
+        }
+        set exported [open /tmp/systemcare-support-export.txt r]
+        fconfigure $exported -encoding utf-8
+        set content [read $exported]
+        close $exported
+        assert [expr {$content eq $bundle}] "Exported support report differs from preview"
+    }
+    if {[info exists ::env(SCHEDULE_FIXTURES)]} {
+        send $app {.body.bar.more invoke; .checks.schedule invoke}
+        send $app {
+            .schedule.form.backend current 2
+            event generate .schedule.form.backend <<ComboboxSelected>>
+            .schedule.form.time delete 0 end
+            .schedule.form.time insert 0 "11:23"
+            .schedule.actions.add invoke
+        }
+        set jobs [send $app {.schedule.jobs get 0 end}]
+        set status [send $app {set scheduleMessage}]
+        assert [expr {[string first "daily-1123" $jobs] >= 0}] "GUI could not add schedule: $status"
+        send $app {.schedule.jobs selection set 0; .schedule.actions.remove invoke}
+        assert [expr {[send $app {.schedule.jobs size}] == 0}] "GUI could not remove schedule"
+        send $app {destroy .schedule}
+        send $app {.body.bar.more invoke; .checks.scrub invoke; .scrub.start invoke}
+        for {set i 0} {$i < 200} {incr i} {
+            if {![send $app {.body.bar.more instate disabled}]} break
+            after 50
+        }
+        set report [send $app {.body.report.text get 1.0 end}]
+        assert [expr {[string first {filesystem --mount / --scrub} $report] >= 0}] "GUI scrub action did not launch"
+    }
+    if {[info exists ::env(JOURNAL_FIXTURES)]} {
+        send $app {
+            appendReport "marker: unique journal entry\nWarning: isolated note\n"
+            .body.tools.query insert 0 "unique journal"
+            .body.tools.find invoke
+        }
+        assert [expr {[llength [send $app {.body.report.text tag ranges hit}]] == 2}] "Search failed"
+        send $app {.body.tools.filter invoke}
+        assert [expr {[llength [send $app {.body.report.text tag ranges hidden}]] > 0}] "Filter did not hide lines"
+        send $app {saveJournal /tmp/systemcare-gui-export.txt; .body.tools.filter invoke}
+        set exported [open /tmp/systemcare-gui-export.txt r]
+        set value [read $exported]
+        close $exported
+        assert [expr {[string first {unique journal entry} $value] >= 0}] "Export failed"
+        send $app {launch {full --save}}
+        for {set i 0} {$i < 200} {incr i} {
+            set fileId [send $app {set activePartial}]
+            if {$fileId ne ""} break
+            after 10
+        }
+        assert [expr {$fileId ne ""}] "Partial report ID missing"
+        send $app {.body.footer.stop invoke}
+        for {set i 0} {$i < 200} {incr i} {
+            if {![send $app {.body.footer.stop instate !disabled}]} {
+                set status [send $app {set status}]
+                if {$status eq "Проверка отменена"} {break}
+            }
+            after 20
+        }
+        assert [expr {$i < 200}] "Cancellation did not finish"
+        set value [send $app {.body.report.text get 1.0 end}]
+        assert [expr {[string first "Частичный отчёт сохранён." $value] >= 0}] "Partial report was not finalized"
+        send $app {.body.bar.more invoke; .checks.reports invoke}
+        set statuses [send $app {.archive.panel.options cget -values}]
+        assert [expr {[string first "Отменена" $statuses] >= 0}] "History missed cancellation status"
+        send $app {destroy .archive}
+    }
+    send $app {.nav.cleanup invoke}
+    for {set i 0} {$i < 100} {incr i} {
+        if {[send $app {set cleanupStatus}] ne "Читаю список пакетного менеджера…"} break
+        after 50
+    }
+    assert [expr {$i < 100}] "Cleanup preview timed out"
+    assert [send $app {.cleanup.actions.copy instate disabled}] "Nothing was selected yet"
+    if {[info exists ::env(CLEANUP_FIXTURES)]} {
+        set rows [send $app {.cleanup.list.items get 0 end}]
+        assert [expr {[llength $rows] == 2}] "Wrong candidate count: $rows"
+        assert [expr {[string first "systemcare-test-keep" $rows] < 0}] "Manual package was offered"
+        send $app {
+            .cleanup.list.items selection set 1
+            event generate .cleanup.list.items <<ListboxSelect>>
+            .cleanup.actions.preview invoke
+        }
+        for {set attempt 0} {$attempt < 60} {incr attempt} {
+            if {[send $app {.cleanup.actions.copy instate !disabled}]} break
+            after 100
+        }
+        assert [send $app {.cleanup.actions.copy instate !disabled}] "Cleanup preview failed"
+        set kib [string trim [exec dpkg-query -W {-f=${Installed-Size}} systemcare-test-leaf]]
+        set expected [expr {$kib eq "" ? "Общий объём неизвестен" : "$kib"}]
+        if {$kib ne ""} {set expected "[expr {$kib * 1024}] байт"}
+        assert [expr {[string first $expected [send $app {set cleanupStatus}]] >= 0}] "Cleanup size was not shown"
+        if {[info exists ::env(CLEANUP_SCREENSHOT)]} {
+            set cleanupWindow [send $app {winfo id .cleanup}]
+            exec import -window $cleanupWindow /out/cleanup-gnome.png
+        }
+        send $app {.cleanup.actions.copy invoke}
+        set cleanup [clipboard get]
+        assert [expr {[string first "systemcare-test-leaf" $cleanup] >= 0}] "Wrong cleanup command: $cleanup"
+        assert [expr {[string first "systemcare-test-base" $cleanup] < 0}] "Unselected package in command"
+    }
+    send $app {destroy .cleanup}
+    send $app {.body.bar.copy invoke}
+    set copied [clipboard get]
+    assert [expr {[string first "Загруженное ядро:" $report] >= 0}] "Missing running kernel version: $report"
+    assert [expr {[string first {smart --install} $copied] >= 0}] "Clipboard missing CLI help"
+    send $app {
+        .body.report.text configure -state normal
+        .body.report.text delete 1.0 end
+        .body.report.text configure -state disabled
+        .nav.check invoke
+    }
+    for {set i 0} {$i < 100} {incr i} {
+        if {![send $app {.nav.check instate disabled}]} break
+        after 50
+    }
+    set report [send $app {.body.report.text get 1.0 end}]
+    assert [expr {[string first "Система:" $report] >= 0}] "Missing diagnostic result"
+    set status [send $app {set status}]
+    assert [expr {[string first "замечаниями" $status] >= 0}] "Missing incomplete diagnostic status"
+}
+if {[catch {exercise} message]} {puts stderr $message; exit 1}
+puts "GUI commands, Cyrillic and clipboard: PASS"
+exit 0
+TCL
+sleep 1
+import -window "$window" "/out/$1${SCREEN_SUFFIX:-}.png"
+if [ "${XDG_SESSION_TYPE:-x11}" = x11 ]; then
+read -r min_width min_height </tmp/systemcare-minimum
+xdotool windowsize --sync "$window" "$min_width" "$min_height"
+[ "$(xdotool getwindowgeometry --shell "$window" | sed -n 's/^WIDTH=//p')" -eq "$min_width" ]
+[ "$(xdotool getwindowgeometry --shell "$window" | sed -n 's/^HEIGHT=//p')" -eq "$min_height" ]
+sleep 1
+import -window "$window" "/out/$1${SCREEN_SUFFIX:-}-compact.png"
+fi
+test ! -s /tmp/gui.log || { cat /tmp/gui.log; exit 1; }
+if [ "$1" = sway ]; then
+  wish /dev/stdin <<'TCL' &
+wm title . "SystemCare tiling test"
+label .label -text "Second tiled window"
+pack .label
+TCL
+  timeout 10 xdotool search --sync --onlyvisible --name '^SystemCare tiling test$' >/dev/null
+  swaymsg -t get_tree | python3 -c '
+import json
+import sys
+
+def tiled(node):
+    yield node
+    for child in node.get("nodes", []):
+        yield from tiled(child)
+
+windows = {node.get("name"): node for node in tiled(json.load(sys.stdin))}
+app = windows["SystemCareAssistant"]
+other = windows["SystemCare tiling test"]
+assert app["shell"] == "xwayland"
+assert 0 < app["rect"]["width"] < 1400
+assert other["rect"]["width"] > 0
+print("Sway: both windows are tiled")
+'
+  sleep 1
+  import -window "$window" "/out/sway-tiled.png"
+fi
+echo "$1: window and CLI: PASS"
