@@ -1,9 +1,9 @@
 use super::{dependency, system_tool};
 use std::fs;
 use std::io;
-use std::process::Command;
+use std::process::{Command, ExitStatus};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
     Complete,
     Findings,
@@ -12,11 +12,126 @@ pub enum Outcome {
 
 pub type Check = io::Result<Outcome>;
 
+fn print_integrity_records(heading: &str, records: &[&str]) {
+    const LIMIT: usize = 80;
+    if records.is_empty() {
+        return;
+    }
+    println!("\n{heading}: {}", records.len());
+    for line in records.iter().take(LIMIT) {
+        println!("{line}");
+    }
+    if records.len() > LIMIT {
+        println!("Показаны первые {LIMIT} из {} записей.", records.len());
+    }
+}
+
+#[derive(Default)]
+struct PacmanIntegrity<'a> {
+    backups: Vec<&'a str>,
+    altered: Vec<&'a str>,
+    unverified: Vec<&'a str>,
+}
+
+impl<'a> PacmanIntegrity<'a> {
+    fn parse(stdout: &'a str) -> Self {
+        let mut report = Self::default();
+        // In the C locale pacman sends backup notices and package totals to stdout,
+        // but sends warnings and errors to stderr.
+        for line in stdout
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+        {
+            if line.starts_with("backup file: ") {
+                report.backups.push(line);
+            } else {
+                match pacman_altered_files(line) {
+                    Some(0) => {}
+                    Some(_) => report.altered.push(line),
+                    // Includes "no mtree file": pacman reports it even on exit 0.
+                    None => report.unverified.push(line),
+                }
+            }
+        }
+        report
+    }
+
+    fn outcome(&self, status: ExitStatus, stderr: &str) -> Check {
+        let incomplete = !self.unverified.is_empty()
+            || stderr.lines().map(str::trim).any(|line| {
+                line.starts_with("error:")
+                    || line.starts_with("warning: path too long:")
+                    || line.starts_with("warning: file type not recognized:")
+                    || line.ends_with("(Permission denied)")
+                    || line.ends_with("(Operation not permitted)")
+                    || line.ends_with("(failed to calculate SHA256 checksum)")
+                    || line.ends_with("(SHA256 checksum information not available)")
+            });
+        match status.code() {
+            Some(0 | 1) if incomplete => Ok(Outcome::Unavailable),
+            Some(0 | 1) if !self.altered.is_empty() => Ok(Outcome::Findings),
+            Some(0) if stderr.lines().any(pacman_has_integrity_warning) => Ok(Outcome::Findings),
+            Some(0) => Ok(Outcome::Complete),
+            // Exit 1 is a finding only if backed by a package summary.
+            _ => Err(io::Error::other(format!(
+                "Проверка не завершилась ({status})"
+            ))),
+        }
+    }
+}
+
+fn pacman_has_integrity_warning(line: &str) -> bool {
+    let line = line.trim();
+    // A missing repository database doesn't affect this local installed-package check.
+    !line.is_empty()
+        && !(line.starts_with("warning: database file for '")
+            && line.ends_with("' does not exist (use '-Sy' to download)"))
+}
+
+fn pacman_altered_files(line: &str) -> Option<u64> {
+    let (_, summary) = line.split_once(": ")?;
+    let (total, altered) = summary.split_once(", ")?;
+    let (total, total_label) = total.split_once(' ')?;
+    let (altered, altered_label) = altered.split_once(' ')?;
+    if !matches!(total_label, "total file" | "total files")
+        || !matches!(altered_label, "altered file" | "altered files")
+    {
+        return None;
+    }
+    total.parse::<u64>().ok()?;
+    altered.parse().ok()
+}
+
+fn check_pacman(stdout: &str, stderr: &str, status: ExitStatus) -> Check {
+    let report = PacmanIntegrity::parse(stdout);
+    print_integrity_records("Пакеты с расхождениями", &report.altered);
+    print_integrity_records(
+        "Записи об изменениях конфигурации (справочно)",
+        &report.backups,
+    );
+    print_integrity_records("Проверка не подтверждена", &report.unverified);
+    let mut diagnostics = stderr.lines().filter(|line| !line.trim().is_empty());
+    for line in diagnostics.by_ref().take(30) {
+        eprintln!("{line}");
+    }
+    if diagnostics.next().is_some() {
+        eprintln!("Показаны первые 30 сообщений pacman.");
+    }
+    let outcome = report.outcome(status, stderr)?;
+    match outcome {
+        Outcome::Complete => println!("Отклонений в файлах пакетов не найдено."),
+        Outcome::Findings => println!("Pacman сообщил о расхождениях или предупреждениях."),
+        Outcome::Unavailable => println!("Часть данных недоступна. Итог проверки неполный."),
+    }
+    Ok(outcome)
+}
+
 pub fn integrity(package: Option<&str>) -> Check {
     let Some((name, flags)) = [
         ("dpkg", &["--verify"][..]),
         ("rpm", &["-Va", "--noscripts"][..]),
-        ("pacman", &["-Qkk"][..]),
+        ("pacman", &["-Qkk", "--color", "never"][..]),
         (
             "apk",
             &["--no-network", "audit", "--system", "--check-permissions"][..],
@@ -82,10 +197,12 @@ pub fn integrity(package: Option<&str>) -> Check {
     let output = command.output()?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
+    if name == "pacman" {
+        return check_pacman(&stdout, &stderr, output.status);
+    }
     let findings: Vec<_> = stdout
         .lines()
         .filter(|line| !line.trim().is_empty())
-        .filter(|line| name != "pacman" || !line.ends_with(", 0 altered files"))
         .filter(|line| name != "apk" || !matches!(line.trim(), "m dev/shm/" | "m sys/" | "m proc/"))
         .collect();
     let is_config =
@@ -93,16 +210,7 @@ pub fn integrity(package: Option<&str>) -> Check {
     let (configs, files): (Vec<_>, Vec<_>) = findings.iter().copied().partition(is_config);
     for (heading, records) in [("Файлы пакетов", files), ("Файлы конфигурации", configs)]
     {
-        if records.is_empty() {
-            continue;
-        }
-        println!("\n{heading}: {}", records.len());
-        for line in records.iter().take(80) {
-            println!("{line}");
-        }
-        if records.len() > 80 {
-            println!("Показаны первые 80 из {} записей.", records.len());
-        }
+        print_integrity_records(heading, &records);
     }
     for line in stderr.lines().take(30) {
         eprintln!("{line}");
@@ -512,4 +620,108 @@ pub fn full() -> Check {
     } else {
         Outcome::Complete
     })
+}
+
+#[cfg(test)]
+mod pacman_integrity_tests {
+    use super::*;
+    use std::os::unix::process::ExitStatusExt;
+
+    const CLEAN: &str = "fixture: 1 total file, 0 altered files\n";
+    const BACKUP: &str = concat!(
+        "backup file: fixture: /etc/fixture.conf (Modification time mismatch)\n",
+        "backup file: fixture: /etc/fixture.conf (Size mismatch)\n",
+        "backup file: fixture: /etc/fixture.conf (SHA256 checksum mismatch)\n",
+        "fixture: 14 total files, 0 altered files\n",
+    );
+    const ALTERED: &str = "payload: 30 total files, 1 altered file\n";
+    const WARNING: &str = "warning: payload: /usr/share/payload (Permissions mismatch)\n";
+
+    fn exited(code: i32) -> ExitStatus {
+        ExitStatus::from_raw(code << 8)
+    }
+
+    #[test]
+    fn clean_package_totals_are_not_printed_or_counted() {
+        let report = PacmanIntegrity::parse(CLEAN);
+        assert!(report.backups.is_empty());
+        assert!(report.altered.is_empty());
+        assert!(report.unverified.is_empty());
+        assert_eq!(report.outcome(exited(0), "").unwrap(), Outcome::Complete);
+    }
+
+    #[test]
+    fn backup_notices_are_informational() {
+        let report = PacmanIntegrity::parse(BACKUP);
+        assert_eq!(report.backups.len(), 3);
+        assert!(report.altered.is_empty());
+        assert_eq!(report.outcome(exited(0), "").unwrap(), Outcome::Complete);
+    }
+
+    #[test]
+    fn backup_notices_do_not_mask_altered_packages() {
+        let plural = "another: 2 total files, 2 altered files";
+        let stdout = format!("{BACKUP}{ALTERED}{plural}\n");
+        let report = PacmanIntegrity::parse(&stdout);
+        assert_eq!(report.backups.len(), 3);
+        assert_eq!(report.altered, [ALTERED.trim_end(), plural]);
+        assert_eq!(
+            report.outcome(exited(1), WARNING).unwrap(),
+            Outcome::Findings
+        );
+    }
+
+    #[test]
+    fn successful_exit_with_warning_is_not_clean() {
+        let report = PacmanIntegrity::parse(CLEAN);
+        assert_eq!(
+            report.outcome(exited(0), WARNING).unwrap(),
+            Outcome::Findings
+        );
+    }
+
+    #[test]
+    fn missing_sync_database_does_not_change_local_check_result() {
+        let report = PacmanIntegrity::parse(BACKUP);
+        let stderr = "warning: database file for 'core' does not exist (use '-Sy' to download)\n";
+        assert_eq!(
+            report.outcome(exited(0), stderr).unwrap(),
+            Outcome::Complete
+        );
+    }
+
+    #[test]
+    fn unreadable_data_is_incomplete_even_with_altered_files() {
+        let report = PacmanIntegrity::parse(ALTERED);
+        for diagnostic in [
+            "warning: payload: /usr/share/payload (Permission denied)",
+            "warning: payload: /usr/share/payload (failed to calculate SHA256 checksum)",
+            "warning: payload: /usr/share/payload (SHA256 checksum information not available)",
+            "error: failed to initialize alpm library",
+        ] {
+            assert_eq!(
+                report.outcome(exited(1), diagnostic).unwrap(),
+                Outcome::Unavailable,
+                "{diagnostic}"
+            );
+        }
+    }
+
+    #[test]
+    fn missing_metadata_or_unknown_output_is_incomplete() {
+        for line in ["fixture: no mtree file", "unknown log, 0 altered files"] {
+            let report = PacmanIntegrity::parse(line);
+            assert_eq!(report.unverified, [line]);
+            assert_eq!(report.outcome(exited(0), "").unwrap(), Outcome::Unavailable);
+        }
+    }
+
+    #[test]
+    fn unexplained_nonzero_exit_or_signal_is_an_error() {
+        let report = PacmanIntegrity::parse(BACKUP);
+        assert!(report.outcome(exited(1), "").is_err());
+        let report = PacmanIntegrity::parse(ALTERED);
+        assert!(report.outcome(exited(2), WARNING).is_err());
+        assert!(report.outcome(ExitStatus::from_raw(15), WARNING).is_err());
+    }
 }
