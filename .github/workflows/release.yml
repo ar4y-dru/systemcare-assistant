@@ -1,4 +1,4 @@
-name: Linux Release
+name: Linux Build and Release Draft
 
 on:
   push:
@@ -51,8 +51,8 @@ jobs:
           path: target/staging/systemcare-linux-x86_64.zip
           if-no-files-found: error
 
-  publish:
-    if: github.ref == 'refs/heads/main'
+  release-draft:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
     needs: build
     runs-on: ubuntu-24.04
     permissions:
@@ -62,16 +62,21 @@ jobs:
         with:
           name: systemcare-linux-x86_64
 
-      - name: Publish new version
+      - name: Prepare release draft
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           VERSION: ${{ needs.build.outputs.version }}
         run: |
           tag="v$VERSION"
-          existing_tags=$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" --jq '.[].tag_name')
-          if grep -Fxq -- "$tag" <<< "$existing_tags"; then
-            echo "Release $tag already exists, including drafts. Skipping publication."
+          release_state=$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" \
+            --jq ".[] | select(.tag_name == \"$tag\") | if .draft then \"draft\" else \"published\" end")
+          if grep -Fxq -- draft <<< "$release_state"; then
+            echo "::notice::Release draft $tag already exists and awaits manual review."
+            exit 0
+          fi
+          if grep -Fxq -- published <<< "$release_state"; then
+            echo "Release $tag is already published. Skipping draft creation."
             exit 0
           fi
 
@@ -88,5 +93,5 @@ jobs:
             fi
           fi
 
-          gh release create "$tag" systemcare-linux-x86_64.zip \
+          gh release create "$tag" systemcare-linux-x86_64.zip --draft \
             --target "$GITHUB_SHA" --title "SystemCareAssistant $VERSION" --generate-notes
