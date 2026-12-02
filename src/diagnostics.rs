@@ -127,9 +127,22 @@ fn check_pacman(stdout: &str, stderr: &str, status: ExitStatus) -> Check {
     Ok(outcome)
 }
 
+fn dpkg_unverified(line: &str) -> bool {
+    let mut fields = line.split_whitespace();
+    let Some(result) = fields.next() else {
+        return false;
+    };
+    if result == "missing" {
+        return line.ends_with(" (Permission denied)")
+            || line.ends_with(" (Operation not permitted)");
+    }
+    // dpkg emits an all-unknown result when it cannot read a file for hashing.
+    result.len() == 9 && result.bytes().all(|byte| matches!(byte, b'?' | b'.'))
+}
+
 pub fn integrity(package: Option<&str>) -> Check {
     let Some((name, flags)) = [
-        ("dpkg", &["--verify"][..]),
+        ("dpkg", &["--verify-format=rpm", "--verify"][..]),
         ("rpm", &["-Va", "--noscripts"][..]),
         ("pacman", &["-Qkk", "--color", "never"][..]),
         (
@@ -200,11 +213,11 @@ pub fn integrity(package: Option<&str>) -> Check {
     if name == "pacman" {
         return check_pacman(&stdout, &stderr, output.status);
     }
-    let findings: Vec<_> = stdout
+    let (unverified, findings): (Vec<_>, Vec<_>) = stdout
         .lines()
         .filter(|line| !line.trim().is_empty())
         .filter(|line| name != "apk" || !matches!(line.trim(), "m dev/shm/" | "m sys/" | "m proc/"))
-        .collect();
+        .partition(|line| name == "dpkg" && dpkg_unverified(line));
     let is_config =
         |line: &&str| matches!(name, "dpkg" | "rpm") && line.split_whitespace().nth(1) == Some("c");
     let (configs, files): (Vec<_>, Vec<_>) = findings.iter().copied().partition(is_config);
@@ -212,18 +225,29 @@ pub fn integrity(package: Option<&str>) -> Check {
     {
         print_integrity_records(heading, &records);
     }
+    let unavailable: Vec<_> = unverified
+        .iter()
+        .map(|line| {
+            line.split_once(char::is_whitespace)
+                .map_or(*line, |(_, details)| details.trim_start())
+        })
+        .collect();
+    print_integrity_records("Не удалось проверить", &unavailable);
     for line in stderr.lines().take(30) {
         eprintln!("{line}");
     }
-    if !output.status.success() && (findings.is_empty() || output.status.code() != Some(1)) {
+    if !output.status.success()
+        && (findings.is_empty() && unverified.is_empty() || output.status.code() != Some(1))
+    {
         return Err(io::Error::other(format!(
             "Проверка не завершилась ({})",
             output.status
         )));
     }
-    if stderr
-        .lines()
-        .any(|line| line.contains("Permission denied") || line.trim_start().starts_with("error:"))
+    if !unverified.is_empty()
+        || stderr.lines().any(|line| {
+            line.contains("Permission denied") || line.trim_start().starts_with("error:")
+        })
     {
         println!("Часть данных недоступна. Итог проверки неполный.");
         return Ok(Outcome::Unavailable);
@@ -234,6 +258,27 @@ pub fn integrity(package: Option<&str>) -> Check {
     } else {
         println!("Записей об отклонениях: {}. Среди них могут быть локальные настройки или файлы, исключённые из образа.", findings.len());
         Ok(Outcome::Findings)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn dpkg_distinguishes_unverified_paths_from_findings() {
+    for line in [
+        "missing     /var/lib/private/entry (Permission denied)",
+        "missing   c /etc/private.conf (Operation not permitted)",
+        "????????? c /etc/sudoers",
+    ] {
+        assert!(dpkg_unverified(line), "{line}");
+    }
+    for line in [
+        "missing   c /etc/really-missing.conf",
+        "missing     /opt/manual (example)",
+        "??S??????   /usr/share/applications/example.desktop",
+        "??5??????   /usr/bin/changed",
+        "?M???????   /usr/bin/wrong-type",
+    ] {
+        assert!(!dpkg_unverified(line), "{line}");
     }
 }
 

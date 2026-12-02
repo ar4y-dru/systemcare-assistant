@@ -48,17 +48,23 @@ proc buttonImage {name radius fill {outline ""}} {
     return $name
 }
 
-proc roundedButton {name base hover pressed disabled ring text muted} {
-    global scale
-    set radius [expr {round(11 * $scale)}]
+proc roundedSurface {name radius base hover pressed disabled ring} {
     set image [buttonImage ${name}Normal $radius $base]
     set over [buttonImage ${name}Over $radius $hover]
     set down [buttonImage ${name}Down $radius $pressed]
     set off [buttonImage ${name}Off $radius $disabled]
     set focus [buttonImage ${name}Focus $radius $base $ring]
+    set focusOver [buttonImage ${name}FocusOver $radius $hover $ring]
+    set focusDown [buttonImage ${name}FocusDown $radius $pressed $ring]
     ttk::style element create $name.surface image \
-        [list $image disabled $off pressed $down focus $focus active $over] \
+        [list $image disabled $off {pressed focus} $focusDown pressed $down \
+            {active focus} $focusOver focus $focus active $over] \
         -border $radius -padding 0 -sticky news
+}
+
+proc roundedButton {name base hover pressed disabled ring text muted {radius 0}} {
+    if {$radius == 0} {set radius [expr {round(11 * $::scale)}]}
+    roundedSurface $name $radius $base $hover $pressed $disabled $ring
     ttk::style layout $name.TButton [list $name.surface -sticky news -children {
         Button.padding -sticky news -children {Button.label -sticky news}
     }]
@@ -70,13 +76,24 @@ roundedButton Primary "#b9defe" "#d2ebff" "#92c6f5" "#789ebb" "#ffffff" "#102a4a
 roundedButton Nav "#244c78" "#2f608f" "#183e67" "#234469" "#a6d7ff" "#f2f8ff" "#a4bad2"
 roundedButton Quiet "#edf3fa" "#dceafb" "#ccddf3" "#edf3fa" "#4779b0" "#244a73" "#677d95"
 ttk::style configure Quiet.TButton -padding {14 8} -anchor center -background "#ffffff"
+ttk::style map Quiet.TButton -background {{ } #ffffff}
+roundedSurface CompactMenu 7 "#244c78" "#2f608f" "#183e67" "#d6e2ef" "#a6d7ff"
+ttk::style layout Compact.TMenubutton {
+    CompactMenu.surface -sticky news -children {
+        Menubutton.padding -sticky news -children {
+            Menubutton.indicator -side right -sticky e
+            Menubutton.label -side left -sticky news
+        }
+    }
+}
 ttk::style configure Compact.TMenubutton -padding {6 4} -font CompactFont -width 0 \
-    -background "#244c78" -foreground "#ffffff" -arrowcolor "#ffffff"
-ttk::style map Compact.TMenubutton -background {disabled #d6e2ef active #2f608f} \
+    -background "#ffffff" -foreground "#ffffff" -arrowcolor "#ffffff"
+ttk::style map Compact.TMenubutton -background {{ } #ffffff} \
     -foreground {disabled #425971} -arrowcolor {disabled #425971}
+roundedButton Compact "#edf3fa" "#dceafb" "#ccddf3" "#edf3fa" "#4779b0" "#244a73" "#677d95" 7
 ttk::style configure Compact.TButton -padding {7 4} -font CompactFont -width 0 \
-    -background "#edf3fa" -foreground "#244a73"
-ttk::style map Compact.TButton -background {pressed #ccddf3 active #dceafb}
+    -background "#ffffff" -anchor center
+ttk::style map Compact.TButton -background {{ } #ffffff}
 ttk::style configure Vertical.TScrollbar -background "#d6e2ef" -troughcolor "#f5f8fc" \
     -bordercolor "#f5f8fc" -arrowcolor "#52739a" -width 10
 
@@ -94,7 +111,10 @@ proc matchButtonSurround {} {
         set button .nav.$id
         set center [expr {[winfo y $button] + [winfo height $button] / 2.0}]
         set fraction [expr {max(0, min(1, $center / ($height - 1)))}]
-        ttk::style configure [$button cget -style] -background [navColor $fraction]
+        set style [$button cget -style]
+        set surround [navColor $fraction]
+        ttk::style configure $style -background $surround
+        ttk::style map $style -background [list {} $surround]
     }
 }
 
@@ -226,6 +246,8 @@ frame .body.footer -background "#eef3f9"
 label .body.footer.status -textvariable status -anchor w -width 1 -justify left \
     -background "#eef3f9" -foreground "#425971"
 ttk::style configure Footer.Quiet.TButton -background "#eef3f9"
+ttk::style map Footer.Quiet.TButton -background {{ } #eef3f9}
+ttk::style map Footer.Compact.TButton -background {{ } #eef3f9}
 ttk::button .body.footer.stop -style Footer.Quiet.TButton -text "Отменить" -command cancelJob
 .body.footer.stop state disabled
 grid columnconfigure .body.footer 0 -weight 1
@@ -326,7 +348,7 @@ proc layoutWindow {width height} {
         pack configure .body.footer -padx 6 -pady 5
         .body.report.text configure -font CompactReportFont -padx 8 -pady 6
         .body.footer.status configure -font CompactFont
-        .body.footer.stop configure -style Compact.TButton
+        .body.footer.stop configure -style Footer.Compact.TButton
         .body.tools.query configure -font CompactFont -width 10
         .body.tools.find configure -style Compact.TButton
         .body.tools.filter configure -style Compact.Journal.TCheckbutton
