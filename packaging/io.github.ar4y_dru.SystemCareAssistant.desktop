@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Name=SystemCareAssistant
+GenericName=System Diagnostics
+GenericName[ru]=Диагностика системы
+Comment=Check hardware and system health and manage diagnostic reports
+Comment[ru]=Проверка оборудования и состояния системы, работа с диагностическими отчётами
+Exec=/usr/bin/systemcare gui
+TryExec=/usr/bin/systemcare
+Icon=io.github.ar4y_dru.SystemCareAssistant
+Terminal=false
+Categories=System;Monitor;
+Keywords=diagnostics;health;battery;disk;
+Keywords[ru]=диагностика;система;батарея;диск;
