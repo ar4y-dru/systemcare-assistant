@@ -106,6 +106,15 @@ proc exercise {directory locale mode} {
     compact $app
     puts "TK_COMPACT_PASS locale=$locale geometry=[send $app {wm geometry .}] screen=[send $app {list [winfo screenwidth .] [winfo screenheight .]}]"
     capture $app $directory compact.png
+    send $app {
+        .body.bar.actions state {active focus}
+        .body.bar.export state active
+    }
+    capture $app $directory compact-hover.png
+    send $app {
+        .body.bar.actions state {!active !focus}
+        .body.bar.export state !active
+    }
 
     send $app {event generate .body.bar.actions <<Invoke>>}
     eventually {send $app {winfo viewable .body.bar.actions.menu}} "menu posted from compact window"
