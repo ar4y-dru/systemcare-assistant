@@ -1,0 +1,19 @@
+FROM systemcare-hyprland:arch AS guest
+USER root
+RUN pacman -Syu --noconfirm --needed linux mkinitcpio seatd mesa && pacman -Scc --noconfirm
+RUN set -eu; \
+    release=$(basename "$(find /usr/lib/modules -mindepth 1 -maxdepth 1 -type d | head -1)"); \
+    sed -i 's/^MODULES=.*/MODULES=(virtio_pci virtio_blk ext4 bochs drm drm_kms_helper)/' /etc/mkinitcpio.conf; \
+    mkinitcpio -k "$release" -g /boot/initramfs-linux.img
+RUN groupadd -f seat && \
+    (id -u tester >/dev/null 2>&1 || useradd -m tester) && \
+    usermod -aG seat,video,render tester && \
+    ln -sf /dev/null /etc/systemd/system/systemd-firstboot.service && \
+    ln -sf /usr/share/zoneinfo/UTC /etc/localtime && \
+    install -d -m 1777 /tmp/.X11-unix && \
+    install -d -o tester -g tester -m 755 /out
+
+FROM systemcare-hyprland:arch
+USER root
+RUN pacman -Syu --noconfirm --needed qemu-system-x86 e2fsprogs && pacman -Scc --noconfirm
+COPY --from=guest / /guest/

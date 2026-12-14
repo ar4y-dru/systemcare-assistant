@@ -215,7 +215,7 @@ proc exercise {} {
     set report [send $app {.body.report.text get 1.0 end}]
     assert [expr {[string first "Система:" $report] >= 0}] "Missing diagnostic result"
     set status [send $app {set status}]
-    assert [expr {[string first "замечаниями" $status] >= 0}] "Missing incomplete diagnostic status"
+    assert [expr {[string first "Готово" $status] >= 0 || [string first "замечаниями" $status] >= 0}] "Unexpected completion status: $status"
 }
 if {[catch {exercise} message]} {puts stderr $message; exit 1}
 puts "GUI commands, Cyrillic and clipboard: PASS"

@@ -22,7 +22,7 @@ fn write_json(value: &serde_json::Value) -> io::Result<()> {
 }
 
 const HELP: &str = "SystemCareAssistant
-  gui [--wayland]  графическое окно, Wayland доступен в экспериментальной сборке
+  gui [--wayland]  графическое окно (X11/XWayland или GTK4 Wayland)
   check            батарея и события ядра за 24 ч
   full [--save]    полная диагностика с сохранением по запросу
   reports [ID]     список и просмотр отчётов
@@ -288,7 +288,7 @@ fn main() -> ExitCode {
         ["gui", "--wayland"] => wayland::run(),
         #[cfg(not(feature = "wayland"))]
         ["gui", "--wayland"] => Err(io::Error::other(
-            "Соберите экспериментальный интерфейс с --features wayland.",
+            "Эта сборка не содержит нативный Wayland-интерфейс.",
         )),
         ["battery"] => battery(),
         ["health", rest @ ..] => dashboard::health(rest),
@@ -304,6 +304,11 @@ fn main() -> ExitCode {
                 }
             }
         }
+        ["schedule", "--run-if-due", id] => match schedule::run_if_due(id) {
+            Ok(Some(code)) => return code,
+            Ok(None) => Ok(()),
+            Err(error) => Err(error),
+        },
         ["schedule", rest @ ..] => schedule::run(rest),
         ["reports"] => reports::list(false),
         ["reports", "--ids"] => reports::list(true),

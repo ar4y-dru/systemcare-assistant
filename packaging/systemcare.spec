@@ -2,13 +2,13 @@ Name: systemcare
 Version: %{app_version}
 Release: 1
 Summary: SystemCareAssistant Linux diagnostics
-License: Unspecified
+License: MIT
 URL: https://github.com/ar4y-dru/systemcare-assistant
 BuildArch: x86_64
-Requires: tk, hicolor-icon-theme
+Requires: tk, hicolor-icon-theme, gtk4
 AutoReqProv: no
 
-# Keep the tested static release binary byte-for-byte.
+# Keep the tested Wayland-enabled package binary byte-for-byte.
 %global debug_package %{nil}
 %global __os_install_post %{nil}
 %global _build_id_links none
@@ -21,6 +21,8 @@ cd %{package_source}
 sh install-files.sh "%{buildroot}"
 
 %files
+%license /usr/share/licenses/systemcare/LICENSE
+/usr/share/doc/systemcare/copyright
 /usr/bin/systemcare
 /usr/share/applications/io.github.ar4y_dru.SystemCareAssistant.desktop
 /usr/share/icons/hicolor/scalable/apps/io.github.ar4y_dru.SystemCareAssistant.svg

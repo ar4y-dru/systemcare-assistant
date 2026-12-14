@@ -8,7 +8,7 @@ use std::process::{Command, Stdio};
 
 const MARKER: &str = "# Created by SystemCareAssistant\n";
 const CRON_MARKER: &str = " # systemcare:";
-const USAGE: &str = "systemcare schedule [--systemd|--cron] list | add daily HH:MM | add weekly mon HH:MM | add monthly DAY HH:MM | remove ID | upgrade";
+const USAGE: &str = "systemcare schedule [--systemd|--cron] list | add daily HH:MM | add weekly mon HH:MM | add monthly DAY|last HH:MM | remove ID | upgrade";
 const DAYS: [&str; 7] = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
 
 #[derive(Clone, Copy)]
@@ -31,6 +31,7 @@ struct Job {
     id: String,
     calendar: String,
     cron: String,
+    last_day: bool,
 }
 
 fn parse_job(parts: &[&str]) -> Option<Job> {
@@ -47,8 +48,14 @@ fn parse_job(parts: &[&str]) -> Option<Job> {
     {
         return None;
     }
-    let (id, date, cron_day, cron_week) = match parts {
-        ["daily", _] => ("daily".into(), "*-*-*".into(), "*".into(), "*".into()),
+    let (id, date, cron_day, cron_week, last_day) = match parts {
+        ["daily", _] => (
+            "daily".into(),
+            "*-*-*".into(),
+            "*".into(),
+            "*".into(),
+            false,
+        ),
         ["weekly", day, _] => {
             let number = DAYS.iter().position(|entry| entry == day)? + 1;
             let name = format!("{}{}", day[..1].to_ascii_uppercase(), &day[1..]);
@@ -57,8 +64,16 @@ fn parse_job(parts: &[&str]) -> Option<Job> {
                 format!("{name} *-*-*"),
                 "*".into(),
                 (number % 7).to_string(),
+                false,
             )
         }
+        ["monthly", "last", _] => (
+            "monthly-last".into(),
+            "*-*-*".into(),
+            "28-31".into(),
+            "*".into(),
+            true,
+        ),
         ["monthly", day, _] => {
             if !day.bytes().all(|ch| ch.is_ascii_digit()) {
                 return None;
@@ -72,6 +87,7 @@ fn parse_job(parts: &[&str]) -> Option<Job> {
                 format!("*-*-{day:02}"),
                 day.to_string(),
                 "*".into(),
+                false,
             )
         }
         _ => return None,
@@ -80,6 +96,7 @@ fn parse_job(parts: &[&str]) -> Option<Job> {
         id: format!("{id}-{hour}{minute}"),
         calendar: format!("{date} {time}:00"),
         cron: format!("{minute} {hour} {cron_day} * {cron_week}"),
+        last_day,
     })
 }
 
@@ -184,6 +201,14 @@ fn owned(path: &Path) -> bool {
         && fs::read_to_string(path).is_ok_and(|data| data.starts_with(MARKER))
 }
 
+fn systemd_action(job: &Job) -> String {
+    if job.last_day {
+        format!("schedule --run-if-due {}", job.id)
+    } else {
+        "full --save --scheduled".to_string()
+    }
+}
+
 fn systemd_add(job: &Job, executable: &str) -> io::Result<()> {
     if !systemd_ready() {
         return Err(io::Error::other(
@@ -204,8 +229,9 @@ fn systemd_add(job: &Job, executable: &str) -> io::Result<()> {
             )
         })
         .unwrap_or_default();
+    let action = systemd_action(job);
     let service_text = format!(
-        "{MARKER}[Unit]\nDescription=SystemCareAssistant diagnostics\n[Service]\nType=oneshot\n{state}ExecStart=:{} full --save --scheduled\nSuccessExitStatus=1 3\n",
+        "{MARKER}[Unit]\nDescription=SystemCareAssistant diagnostics\n[Service]\nType=oneshot\n{state}ExecStart=:{} {action}\nSuccessExitStatus=1 3\n",
         unit_quote(executable)
     );
     let timer_text = format!(
@@ -339,14 +365,32 @@ fn cron_entry(line: &str) -> Option<(&str, &str)> {
         return None;
     }
     let (command, id) = line.rsplit_once(CRON_MARKER)?;
+    let guarded = format!(" schedule --run-if-due {id} >/dev/null 2>&1");
     if !valid_id(id)
         || !(command.ends_with(" full --save >/dev/null 2>&1")
-            || command.ends_with(" full --save --scheduled >/dev/null 2>&1"))
+            || command.ends_with(" full --save --scheduled >/dev/null 2>&1")
+            || command.ends_with(&guarded))
     {
         return None;
     }
     let end = command.match_indices(' ').nth(4)?.0;
     Some((id, &command[..end]))
+}
+
+fn cron_command(job: &Job, executable: &str, state: Option<&Path>) -> io::Result<String> {
+    let state = state
+        .map(path_text)
+        .transpose()?
+        .map(shell_quote)
+        .transpose()?
+        .map(|path| format!("XDG_STATE_HOME={path} "))
+        .unwrap_or_default();
+    let action = if job.last_day {
+        format!("schedule --run-if-due {} >/dev/null 2>&1", job.id)
+    } else {
+        "full --save --scheduled >/dev/null 2>&1".to_string()
+    };
+    Ok(format!("{state}{} {action}", shell_quote(executable)?))
 }
 
 fn cron_add(job: &Job, executable: &str) -> io::Result<()> {
@@ -357,27 +401,16 @@ fn cron_add(job: &Job, executable: &str) -> io::Result<()> {
     {
         return Err(io::Error::other("Такое расписание уже существует."));
     }
-    let state = state_path()
-        .as_deref()
-        .map(path_text)
-        .transpose()?
-        .map(shell_quote)
-        .transpose()?
-        .map(|path| format!("XDG_STATE_HOME={path} "))
-        .unwrap_or_default();
+    let state = state_path();
+    let command = cron_command(job, executable, state.as_deref())?;
     let mut table = old.clone();
     if !table.is_empty() && !table.ends_with('\n') {
         table.push('\n');
     }
-    table.push_str(&format!(
-        "{} {state}{} full --save --scheduled >/dev/null 2>&1{CRON_MARKER}{}\n",
-        job.cron,
-        shell_quote(executable)?,
-        job.id
-    ));
+    table.push_str(&format!("{} {command}{CRON_MARKER}{}\n", job.cron, job.id));
     cron_write(&old, &table)?;
     println!(
-        "Запись добавлена в пользовательский crontab. Для запуска должен работать демон cron."
+        "Расписание сохранено в пользовательском crontab. Для полного отчёта требуется работающий cron."
     );
     Ok(())
 }
@@ -474,6 +507,25 @@ fn upgrade(backend: Backend) -> io::Result<usize> {
     Ok(count)
 }
 
+fn is_last_day(date: chrono::NaiveDate) -> bool {
+    use chrono::Datelike;
+    date.succ_opt()
+        .is_none_or(|tomorrow| tomorrow.month() != date.month())
+}
+
+pub fn run_if_due(id: &str) -> io::Result<Option<std::process::ExitCode>> {
+    if !valid_id(id) || !id.starts_with("monthly-last-") {
+        return Err(io::Error::other(
+            "Некорректная задача последнего дня месяца.",
+        ));
+    }
+    let today = chrono::Local::now().date_naive();
+    if !is_last_day(today) {
+        return Ok(None);
+    }
+    crate::reports::record_full(true).map(Some)
+}
+
 pub fn run(args: &[&str]) -> io::Result<()> {
     let (backend, args) = match args {
         ["--systemd", args @ ..] => (Backend::Systemd, args),
@@ -524,5 +576,84 @@ pub fn run(args: &[&str]) -> io::Result<()> {
             Ok(())
         }
         _ => Err(io::Error::other(USAGE)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_monthly_day() {
+        let job = parse_job(&["monthly", "31", "06:17"]).unwrap();
+        assert_eq!(job.id, "monthly-31-0617");
+        assert_eq!(job.calendar, "*-*-31 06:17:00");
+        assert_eq!(job.cron, "17 06 31 * *");
+        assert!(!job.last_day);
+    }
+
+    #[test]
+    fn parses_monthly_last_day() {
+        let job = parse_job(&["monthly", "last", "06:17"]).unwrap();
+        assert_eq!(job.id, "monthly-last-0617");
+        assert_eq!(job.calendar, "*-*-* 06:17:00");
+        assert_eq!(job.cron, "17 06 28-31 * *");
+        assert!(job.last_day);
+    }
+
+    #[test]
+    fn last_day_systemd_uses_guard() {
+        let job = parse_job(&["monthly", "last", "06:17"]).unwrap();
+        assert_eq!(
+            systemd_action(&job),
+            "schedule --run-if-due monthly-last-0617"
+        );
+    }
+
+    #[test]
+    fn ordinary_systemd_job_runs_full_report() {
+        let job = parse_job(&["monthly", "31", "06:17"]).unwrap();
+        assert_eq!(systemd_action(&job), "full --save --scheduled");
+    }
+
+    #[test]
+    fn rejects_invalid_monthly_day() {
+        assert!(parse_job(&["monthly", "0", "06:17"]).is_none());
+        assert!(parse_job(&["monthly", "32", "06:17"]).is_none());
+    }
+
+    #[test]
+    fn recognizes_last_day_cron_guard() {
+        let line = "17 6 28-31 * * XDG_STATE_HOME='/home/user/.local/state' '/usr/bin/systemcare' schedule --run-if-due monthly-last-0617 >/dev/null 2>&1 # systemcare:monthly-last-0617";
+        assert_eq!(
+            cron_entry(line),
+            Some(("monthly-last-0617", "17 6 28-31 * *"))
+        );
+    }
+
+    #[test]
+    fn last_day_cron_uses_guard() {
+        let job = parse_job(&["monthly", "last", "06:17"]).unwrap();
+        assert_eq!(
+            cron_command(&job, "/usr/bin/systemcare", None).unwrap(),
+            "'/usr/bin/systemcare' schedule --run-if-due monthly-last-0617 >/dev/null 2>&1"
+        );
+    }
+
+    #[test]
+    fn recognizes_month_end_dates() {
+        use chrono::NaiveDate;
+        for (date, expected) in [
+            ("2026-02-27", false),
+            ("2026-02-28", true),
+            ("2026-04-29", false),
+            ("2026-04-30", true),
+        ] {
+            assert_eq!(
+                is_last_day(NaiveDate::parse_from_str(date, "%Y-%m-%d").unwrap()),
+                expected,
+                "{date}"
+            );
+        }
     }
 }
