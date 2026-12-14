@@ -16,7 +16,7 @@ xauth add "$DISPLAY" MIT-MAGIC-COOKIE-1 "$(mcookie)"
 Xvfb "$DISPLAY" -screen 0 1280x800x24 -nolisten tcp -auth "$XAUTHORITY" &
 cp /build/systemcare /tmp/systemcare
 chmod 755 /tmp/systemcare
-for attempt in $(seq 1 20); do
+for _ in $(seq 1 20); do
   if xdpyinfo >/dev/null 2>&1; then break; fi
   sleep 1
 done

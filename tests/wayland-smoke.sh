@@ -19,7 +19,7 @@ exec sh -c 'printf "%s\n" "$DISPLAY" "$WAYLAND_DISPLAY" "$SWAYSOCK" >/tmp/sway-e
 SWAY
     if [ "${NATIVE_SCALE:-1}" = 2 ]; then printf 'output HEADLESS-1 scale 2\n' >>/tmp/sway.conf; fi
     sway -c /tmp/sway.conf >/tmp/sway.log 2>&1 &
-    for attempt in $(seq 1 15); do
+    for _ in $(seq 1 15); do
       [ ! -s /tmp/sway-environment ] || break
       sleep 1
     done
@@ -39,7 +39,7 @@ HYPR
       env -u DISPLAY Hyprland --config /tmp/hyprland.lua >/tmp/compositor.log 2>&1 &
 
       compositor_pid=$!
-      for attempt in $(seq 1 15); do
+      for _ in $(seq 1 15); do
         kill -0 "$compositor_pid" 2>/dev/null || break
         [ ! -s /tmp/hypr-environment ] || break
         sleep 1
@@ -54,7 +54,7 @@ HYPR
   *) exit 2 ;;
 esac
 
-for attempt in $(seq 1 15); do
+for _ in $(seq 1 15); do
   [ ! -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" ] || break
   sleep 1
 done

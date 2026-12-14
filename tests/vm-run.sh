@@ -89,7 +89,7 @@ if [ "${VM_MODE:-}" = grub ]; then
   grep -q SYSTEMCARE_GRUB_REBOOT_PASS reboot.log
 elif [ "${VM_MODE:-}" = kernels ]; then
   grep -q SYSTEMCARE_KERNEL_REMOVAL_PASS vm.log
-  boot_vm /guest/boot/vmlinuz-$backup_release /guest/boot/initrd.img-$backup_release reboot.log
+  boot_vm "/guest/boot/vmlinuz-$backup_release" "/guest/boot/initrd.img-$backup_release" reboot.log
   grep -q SYSTEMCARE_KERNEL_REBOOT_PASS reboot.log
 else
   grep -q SYSTEMCARE_VM_TESTS_PASS vm.log

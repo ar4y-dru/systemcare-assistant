@@ -35,7 +35,7 @@ qemu-system-x86_64 -machine accel=tcg -cpu max -smp 2 -m 2048 \
   -drive file=root.img,format=raw,if=virtio \
   -vga std -nic none -nographic -no-reboot >vm.log 2>&1 &
 qemu_pid=$!
-for attempt in $(seq 1 300); do
+for _ in $(seq 1 300); do
   grep -q SYSTEMCARE_HYPRLAND_PASS vm.log && break
   kill -0 "$qemu_pid" 2>/dev/null || break
   sleep 1

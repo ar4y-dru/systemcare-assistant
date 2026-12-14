@@ -42,7 +42,7 @@ GRUB
     systemd-run --unit=systemcare-test-failed.service --wait /bin/false || true
     logger -p user.err -- 'systemcare isolated boot error fixture'
     journalctl --sync
-    for attempt in $(seq 1 20); do
+    for _ in $(seq 1 20); do
       systemcare boot --json >/tmp/systemcare-boot.json
       if grep -q '"timing": {' /tmp/systemcare-boot.json && grep -q 'Startup finished' /tmp/systemcare-boot.json; then break; fi
       sleep 1
@@ -135,14 +135,14 @@ if [ -e /etc/systemcare-test-ext ]; then
   mount -o ro /dev/vdc /mnt/cancel-test
   setsid systemcare filesystem --mount /mnt/cancel-test --scrub >/tmp/scrub-cancel.log 2>&1 &
   scrub=$!
-  for attempt in $(seq 1 40); do
+  for _ in $(seq 1 40); do
     if btrfs scrub status /mnt/cancel-test | grep -Eq 'Status:[[:space:]]+running'; then break; fi
     sleep 0.2
   done
   btrfs scrub status /mnt/cancel-test | grep -Eq 'Status:[[:space:]]+running'
   kill -TERM "-$scrub"
   wait "$scrub" || true
-  for attempt in $(seq 1 20); do
+  for _ in $(seq 1 20); do
     if ! btrfs scrub status /mnt/cancel-test | grep -Eq 'Status:[[:space:]]+running'; then break; fi
     sleep 0.2
   done
@@ -214,7 +214,7 @@ as_user systemcare schedule --cron list | grep -F monthly-last-0618
 as_user systemcare schedule --cron remove monthly-last-0618
 set +x
 echo "Waiting for both scheduled jobs at $time"
-for attempt in $(seq 1 145); do
+for _ in $(seq 1 145); do
   if find "/home/tester/report systemd" -name '*.txt' | grep -q . &&
      find "/home/tester/report cron" -name '*.txt' | grep -q .; then
     break

@@ -12,12 +12,25 @@ const SUPPORT_USAGE: &str = "systemcare support [--json] [--boot-errors] [--fail
 
 fn collect(tool: &str, args: &[&str]) -> io::Result<String> {
     let path = system_tool(tool).ok_or_else(|| io::Error::other(format!("{tool} недоступен.")))?;
-    let output = Command::new(path).env("LC_ALL", "C").args(args).output()?;
+    let replay = args
+        .iter()
+        .map(|arg| std::ffi::OsString::from(*arg))
+        .collect::<Vec<_>>();
+    let mut output = Command::new(&path).env("LC_ALL", "C").args(args).output()?;
+    if !output.status.success()
+        && crate::privilege::permission_denied(&output.stdout, &output.stderr)
+        && crate::privilege::can_prompt()
+    {
+        output = crate::privilege::run_privileged(&path, &replay)?;
+    }
     if !output.status.success() {
-        return Err(io::Error::other(format!(
-            "{tool}: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        )));
+        let detail = String::from_utf8_lossy(&output.stderr);
+        if crate::privilege::permission_denied(&output.stdout, &output.stderr) {
+            return Err(io::Error::other(format!(
+                "{tool}: доступ запрещён. Предоставьте права администратора или проверьте членство в системной группе."
+            )));
+        }
+        return Err(io::Error::other(format!("{tool}: {}", detail.trim())));
     }
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
@@ -89,14 +102,24 @@ pub fn boot(args: &[&str]) -> io::Result<()> {
     if !args.is_empty() && args != ["--json"] {
         return Err(io::Error::other("systemcare boot [--json]"));
     }
+    crate::progress::report(5, "Загрузка · время старта");
+    let timing = section(collect("systemd-analyze", &["--no-pager", "time"]));
+    crate::progress::report(35, "Загрузка · сбойные службы");
+    let failed = section(failed_services());
+    crate::progress::report(65, "Загрузка · ошибки журнала");
+    let errors = section(boot_errors());
     let sections = json!({
         "schema_version": 1,
-        "timing": section(collect("systemd-analyze", &["--no-pager", "time"])),
-        "failed_services": section(failed_services()),
-        "boot_errors": section(boot_errors())
+        "timing": timing,
+        "failed_services": failed,
+        "boot_errors": errors
     });
     if args == ["--json"] {
-        return write_json(&sections);
+        let result = write_json(&sections);
+        if result.is_ok() {
+            crate::progress::report(100, "Проверка загрузки завершена");
+        }
+        return result;
     }
     for (key, title) in [
         ("timing", "Время загрузки"),
@@ -105,10 +128,12 @@ pub fn boot(args: &[&str]) -> io::Result<()> {
     ] {
         print_section(title, &sections[key]);
     }
+    crate::progress::report(100, "Проверка загрузки завершена");
     Ok(())
 }
 
 pub fn support(args: &[&str]) -> io::Result<()> {
+    crate::progress::report(3, "Отчёт поддержки · сбор сведений");
     if args
         .iter()
         .any(|arg| !matches!(*arg, "--json" | "--failed-services" | "--boot-errors"))
@@ -124,13 +149,19 @@ pub fn support(args: &[&str]) -> io::Result<()> {
         "last_diagnostics": reports::last_status().unwrap_or(Value::Null)
     });
     if args.contains(&"--failed-services") {
+        crate::progress::report(30, "Отчёт поддержки · сбойные службы");
         data["failed_services"] = section(failed_services());
     }
     if args.contains(&"--boot-errors") {
+        crate::progress::report(60, "Отчёт поддержки · журнал загрузки");
         data["boot_errors"] = section(boot_errors());
     }
     if args.contains(&"--json") {
-        return write_json(&data);
+        let result = write_json(&data);
+        if result.is_ok() {
+            crate::progress::report(100, "Отчёт поддержки готов");
+        }
+        return result;
     }
     println!(
         "Отчёт для поддержки SystemCare {}",
@@ -164,6 +195,7 @@ pub fn support(args: &[&str]) -> io::Result<()> {
             print_section(title, &data[key]);
         }
     }
+    crate::progress::report(100, "Отчёт поддержки готов");
     Ok(())
 }
 
@@ -231,31 +263,52 @@ fn disk_metrics(data: &Value) -> Map<String, Value> {
 }
 
 fn smart_devices() -> io::Result<(Vec<Value>, Vec<String>)> {
+    crate::progress::report(20, "Диски · поиск накопителей");
     let tool = system_tool("smartctl").ok_or_else(|| io::Error::other("Для замеров дисков нужен smartctl. Установите smartmontools или используйте systemcare smart --install."))?;
     let scan = collect("smartctl", &["--scan", "-j"])?;
     let scan: Value = serde_json::from_str(&scan)?;
     let devices = scan["devices"].as_array().map_or(&[][..], Vec::as_slice);
     let mut measurements = Vec::new();
     let mut unavailable = Vec::new();
-    for device in devices {
+    for (index, device) in devices.iter().enumerate() {
         let Some(name) = device["name"]
             .as_str()
             .filter(|name| name.starts_with("/dev/"))
         else {
             continue;
         };
-        let mut command = Command::new(&tool);
-        command.args(["-a", "-j", "-n", "standby,2"]);
+        let percent = 25 + ((index as u32 * 55) / devices.len().max(1) as u32) as u8;
+        crate::progress::report(percent, &format!("Диски · {name}"));
+        let mut args = vec![
+            std::ffi::OsString::from("-a"),
+            std::ffi::OsString::from("-j"),
+            std::ffi::OsString::from("-n"),
+            std::ffi::OsString::from("standby,2"),
+        ];
         if let Some(kind) = device["type"].as_str() {
-            command.arg(format!("--device={kind}"));
+            args.push(std::ffi::OsString::from(format!("--device={kind}")));
         }
-        let output = command.arg(name).output()?;
-        let data = serde_json::from_slice::<Value>(&output.stdout).unwrap_or(Value::Null);
+        args.push(std::ffi::OsString::from(name));
+        let result = crate::smart::run(&tool, &args)?;
+        let data = serde_json::from_slice::<Value>(&result.output.stdout).unwrap_or(Value::Null);
         let metrics = disk_metrics(&data);
-        if metrics.is_empty() || output.status.code().is_none_or(|code| code & 7 != 0) {
-            unavailable.push(format!(
-                "{name}: SMART недоступен, накопитель спит или прав недостаточно."
-            ));
+        if metrics.is_empty() || result.output.status.code().is_none_or(|code| code & 7 != 0) {
+            let reason = if crate::privilege::permission_denied(
+                &result.output.stdout,
+                &result.output.stderr,
+            ) {
+                "нет прав на чтение SMART"
+            } else if result
+                .output
+                .status
+                .code()
+                .is_some_and(|code| code & 2 != 0)
+            {
+                "накопитель недоступен или спит"
+            } else {
+                "SMART не вернул показатели"
+            };
+            unavailable.push(format!("{name}: {reason}."));
             continue;
         }
         let identity = data["serial_number"]
@@ -352,6 +405,7 @@ pub fn health(args: &[&str]) -> io::Result<()> {
     {
         return Err(io::Error::other(HEALTH_USAGE));
     }
+    crate::progress::report(5, "Замеры · батарея");
     let mut unavailable = Vec::new();
     let mut devices = match batteries(Path::new(crate::battery::SYSFS)) {
         Ok(devices) if !devices.is_empty() => devices,
@@ -372,6 +426,7 @@ pub fn health(args: &[&str]) -> io::Result<()> {
     if !json_format && system_tool("smartctl").is_none() {
         crate::dependency("smartctl", "smartmontools", operation, install)?;
     }
+    crate::progress::report(15, "Замеры · накопители");
     match smart_devices() {
         Ok((disks, errors)) => {
             devices.extend(disks);
@@ -379,6 +434,7 @@ pub fn health(args: &[&str]) -> io::Result<()> {
         }
         Err(error) => unavailable.push(error.to_string()),
     }
+    crate::progress::report(85, "Замеры · сравнение истории");
     devices.sort_unstable_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
     let dir = reports::state_directory()?.join("health");
     let prior = previous_samples(&dir)?;
@@ -456,6 +512,7 @@ pub fn health(args: &[&str]) -> io::Result<()> {
     if recorded {
         println!("Замер сохранён.");
     }
+    crate::progress::report(100, "Замеры завершены");
     Ok(())
 }
 

@@ -13,7 +13,7 @@ if [ "${XDG_SESSION_TYPE:-x11}" = wayland ]; then
 fi
 /tmp/systemcare gui >/tmp/gui.log 2>&1 &
 active=false
-for attempt in $(seq 1 15); do
+for _ in $(seq 1 15); do
   window=$(xdotool search --onlyvisible --name '^SystemCareAssistant$' | head -n 1)
   if [ -n "$window" ]; then
     active=true

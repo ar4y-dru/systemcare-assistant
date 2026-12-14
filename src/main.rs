@@ -3,8 +3,11 @@ mod cleanup;
 mod dashboard;
 mod diagnostics;
 mod kernel;
+mod privilege;
+mod progress;
 mod reports;
 mod schedule;
+mod smart;
 #[cfg(feature = "wayland")]
 mod wayland;
 
@@ -69,36 +72,59 @@ fn battery_status() -> io::Result<bool> {
 }
 
 fn battery() -> io::Result<()> {
-    battery_status().map(|_| ())
+    progress::report(8, "Батарея · чтение состояния");
+    let result = battery_status().map(|_| ());
+    if result.is_ok() {
+        progress::report(35, "Батарея прочитана");
+    }
+    result
 }
 
 fn events(hours: &str) -> io::Result<()> {
+    progress::report(8, "События ядра · подготовка");
     let tool = system_tool("journalctl")
         .ok_or_else(|| io::Error::other("journalctl недоступен. История загрузок не проверена."))?;
-    let output = Command::new(tool)
+    let since = format!("{hours} hours ago");
+    let args = vec![
+        std::ffi::OsString::from("--no-pager"),
+        std::ffi::OsString::from("--since"),
+        std::ffi::OsString::from(since),
+        std::ffi::OsString::from("_TRANSPORT=kernel"),
+        std::ffi::OsString::from("--priority=warning"),
+        std::ffi::OsString::from("--lines=200"),
+    ];
+    progress::report(22, &format!("События ядра · журнал за {hours} ч"));
+    let mut output = Command::new(&tool)
         .env("LC_ALL", "C")
-        .args([
-            "--no-pager",
-            "--since",
-            &format!("{hours} hours ago"),
-            "_TRANSPORT=kernel",
-            "--priority=warning",
-            "--lines=200",
-        ])
+        .args(&args)
         .output()?;
+    if !output.status.success()
+        && privilege::permission_denied(&output.stdout, &output.stderr)
+        && privilege::can_prompt()
+    {
+        progress::report(82, "События ядра · запрос прав администратора");
+        output = privilege::run_privileged(&tool, &args)?;
+    }
     let diagnostics = String::from_utf8_lossy(&output.stderr);
     if diagnostics.contains("No journal files were found.") {
         return Err(io::Error::other("Файлы журнала ядра недоступны."));
     }
     if !output.status.success() {
+        if privilege::permission_denied(&output.stdout, &output.stderr) {
+            return Err(io::Error::other(
+                "Журнал ядра защищён от чтения. Предоставьте права через запрос администратора или добавьте пользователя в группу systemd-journal.",
+            ));
+        }
         return Err(io::Error::other(format!(
             "Не удалось прочитать журнал ядра: {}",
             diagnostics.trim()
         )));
     }
+    progress::report(92, "События ядра · вывод результата");
     print!("{}", String::from_utf8_lossy(&output.stdout));
     eprint!("{diagnostics}");
     println!("Показано до 200 доступных предупреждений и ошибок ядра. Охват зависит от прав и сохранённой истории.");
+    progress::report(98, "События ядра проверены");
     Ok(())
 }
 
@@ -153,14 +179,32 @@ fn dependency(
         println!("Чтобы установить пакет и продолжить, запустите systemcare {operation} --install с правами администратора.");
         return Ok(None);
     }
-    if !Command::new(manager)
-        .args(args)
-        .arg(package)
-        .status()?
-        .success()
-    {
-        return Err(io::Error::other("Пакетный менеджер не завершил установку."));
+    let mut command_args: Vec<std::ffi::OsString> = args.iter().map(|arg| (*arg).into()).collect();
+    command_args.push(package.into());
+    progress::report(25, &format!("Установка {package}"));
+    if privilege::is_root() {
+        let status = Command::new(&manager).args(&command_args).status()?;
+        if !status.success() {
+            return Err(io::Error::other("Пакетный менеджер не завершил установку."));
+        }
+    } else {
+        if !privilege::can_prompt() {
+            return Err(io::Error::other(format!(
+                "Для установки {package} нужны права администратора. Запустите команду через sudo или из графического окна."
+            )));
+        }
+        progress::report(45, &format!("Установка {package} · ожидание подтверждения"));
+        let output = privilege::run_privileged(&manager, &command_args)?;
+        print!("{}", String::from_utf8_lossy(&output.stdout));
+        eprint!("{}", String::from_utf8_lossy(&output.stderr));
+        if !output.status.success() {
+            return Err(io::Error::other(format!(
+                "Пакетный менеджер не завершил установку ({})",
+                output.status
+            )));
+        }
     }
+    progress::report(90, "Проверка установленной зависимости");
     system_tool(tool)
         .map(Some)
         .ok_or_else(|| io::Error::other(format!("После установки утилита {tool} не найдена.")))
@@ -217,8 +261,10 @@ fn diagnostic_exit(result: diagnostics::Check) -> ExitCode {
     }
 }
 fn smart(install: bool) -> io::Result<()> {
+    progress::report(2, "SMART · подготовка");
     let tool = dependency("smartctl", "smartmontools", "smart", install)?
         .ok_or_else(|| io::Error::other("SMART недоступен."))?;
+    progress::report(8, "SMART · поиск накопителей");
     let scan = Command::new(&tool).arg("--scan").output()?;
     if !scan.status.success() {
         return Err(io::Error::other(
@@ -226,26 +272,55 @@ fn smart(install: bool) -> io::Result<()> {
         ));
     }
     let scan = String::from_utf8_lossy(&scan.stdout);
-    let mut count = 0;
+    let devices = scan
+        .lines()
+        .filter_map(|line| line.split_whitespace().next())
+        .filter(|device| device.starts_with("/dev/"))
+        .collect::<Vec<_>>();
+    if devices.is_empty() {
+        return Err(io::Error::other(
+            "Результат SMART неполный: накопители не обнаружены.",
+        ));
+    }
     let mut incomplete = false;
-    for line in scan.lines() {
-        let mut fields = line.split_whitespace();
-        let Some(device) = fields.next().filter(|device| device.starts_with("/dev/")) else {
-            continue;
-        };
-        count += 1;
+    for (index, device) in devices.iter().enumerate() {
+        let percent = 12 + ((index as u32 * 78) / devices.len() as u32) as u8;
+        progress::report(percent, &format!("SMART {device}"));
         println!("SMART {device}");
-        let status = Command::new(&tool).args(["-a", "-j", device]).status()?;
-        if !status.success() {
+        let args = vec!["-a".into(), "-j".into(), (*device).into()];
+        let result = smart::run(&tool, &args)?;
+        print!("{}", String::from_utf8_lossy(&result.output.stdout));
+        eprint!("{}", String::from_utf8_lossy(&result.output.stderr));
+        if result.elevated {
+            println!("Данные {device} прочитаны с правами администратора.");
+        }
+        if !result.output.status.success() {
             incomplete = true;
-            eprintln!("Код SMART для {device}: {status}. Проверьте отчёт и права доступа.");
+            if privilege::permission_denied(&result.output.stdout, &result.output.stderr) {
+                eprintln!(
+                    "Недостаточно прав для {device}. Запустите SMART из графического окна или через sudo systemcare smart."
+                );
+            } else if result
+                .output
+                .status
+                .code()
+                .is_some_and(|code| code & 2 != 0)
+            {
+                eprintln!("Накопитель {device} недоступен или находится в спящем режиме.");
+            } else {
+                eprintln!(
+                    "Код SMART для {device}: {}. Проверьте отчёт.",
+                    result.output.status
+                );
+            }
         }
     }
-    if count == 0 || incomplete {
+    if incomplete {
         return Err(io::Error::other(
             "Результат SMART неполный или накопители недоступны.",
         ));
     }
+    progress::report(100, "SMART завершён");
     Ok(())
 }
 
@@ -353,12 +428,15 @@ fn main() -> ExitCode {
         ["smart"] => smart(false),
         ["smart", "--install"] => smart(true),
         ["check"] => {
+            progress::report(3, "Быстрая проверка · подготовка");
             println!(
                 "Система: {}",
                 release_value("PRETTY_NAME").unwrap_or_else(|| "Linux".into())
             );
             let battery_result = battery();
+            progress::report(45, "Быстрая проверка · переход к журналу");
             let events_result = events("24");
+            progress::report(98, "Быстрая проверка · итог");
             match (battery_result, events_result) {
                 (Ok(()), Ok(())) => Ok(()),
                 (battery_result, events_result) => {
