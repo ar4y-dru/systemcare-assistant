@@ -20,6 +20,9 @@ font create TitleFont -family $family -size 24 -weight bold
 font create BrandFont -family $family -size 17 -weight bold
 font create SectionFont -family $family -size 11 -weight bold
 font create ReportFont -family "DejaVu Sans Mono" -size 10
+font create JournalTitleFont -family $family -size 11 -weight bold
+font create JournalBodyFont -family $family -size 10
+font create JournalTechFont -family "DejaVu Sans Mono" -size 9
 # Keep controls usable when the compositor gives the window very few logical pixels.
 font create CompactFont -family $family -size -14
 font create CompactReportFont -family "DejaVu Sans Mono" -size -13
@@ -77,6 +80,46 @@ roundedButton Nav "#244c78" "#2f608f" "#183e67" "#234469" "#a6d7ff" "#f2f8ff" "#
 roundedButton Quiet "#edf3fa" "#dceafb" "#ccddf3" "#edf3fa" "#4779b0" "#244a73" "#677d95"
 ttk::style configure Quiet.TButton -padding {14 8} -anchor center -background "#ffffff"
 ttk::style map Quiet.TButton -background {{ } #ffffff}
+ttk::style configure CheckList.TButton -padding {15 11} -anchor w -borderwidth 0 \
+    -relief flat -background "#ffffff" -foreground "#17324d"
+ttk::style map CheckList.TButton \
+    -background [list active "#edf6ff" pressed "#e1efff" disabled "#ffffff"] \
+    -foreground [list disabled "#8294a6"]
+ttk::style configure CheckListPrimary.TButton -padding {15 11} -anchor w -borderwidth 0 \
+    -relief flat -background "#f2f8ff" -foreground "#14558c" -font SectionFont
+ttk::style map CheckListPrimary.TButton \
+    -background [list active "#e4f2ff" pressed "#d7eaff" disabled "#f2f8ff"] \
+    -foreground [list disabled "#8294a6"]
+ttk::style configure JournalTool.TButton -padding {8 4} -background "#f4f7fb" \
+    -foreground "#21486d" -borderwidth 0 -relief flat
+ttk::style map JournalTool.TButton \
+    -background [list active "#e6f1fc" pressed "#d7e8f9" disabled "#f4f7fb"] \
+    -foreground [list disabled "#8294a6"]
+ttk::style configure JournalFilter.TButton -padding {7 4} -background "#f4f7fb" \
+    -foreground "#36536f" -borderwidth 0 -relief flat
+ttk::style map JournalFilter.TButton \
+    -background [list active "#e6f1fc" pressed "#d7e8f9" disabled "#f4f7fb"] \
+    -foreground [list disabled "#8294a6"]
+ttk::style configure Current.JournalFilter.TButton -padding {7 4} -background "#dcecff" \
+    -foreground "#0d4d80" -borderwidth 0 -relief flat
+ttk::style map Current.JournalFilter.TButton \
+    -background [list active "#d1e6ff" pressed "#c3dcf8"] \
+    -foreground [list disabled "#8294a6"]
+ttk::style configure Compact.JournalTool.TButton -padding {5 3} -font CompactFont \
+    -background "#f4f7fb" -foreground "#21486d" -borderwidth 0 -relief flat
+ttk::style map Compact.JournalTool.TButton \
+    -background [list active "#e6f1fc" pressed "#d7e8f9" disabled "#f4f7fb"] \
+    -foreground [list disabled "#8294a6"]
+ttk::style configure Compact.JournalFilter.TButton -padding {4 3} -font CompactFont \
+    -background "#f4f7fb" -foreground "#36536f" -borderwidth 0 -relief flat
+ttk::style map Compact.JournalFilter.TButton \
+    -background [list active "#e6f1fc" pressed "#d7e8f9" disabled "#f4f7fb"] \
+    -foreground [list disabled "#8294a6"]
+ttk::style configure Compact.Current.JournalFilter.TButton -padding {4 3} -font CompactFont \
+    -background "#dcecff" -foreground "#0d4d80" -borderwidth 0 -relief flat
+ttk::style map Compact.Current.JournalFilter.TButton \
+    -background [list active "#d1e6ff" pressed "#c3dcf8"] \
+    -foreground [list disabled "#8294a6"]
 roundedSurface CompactMenu 7 "#244c78" "#2f608f" "#183e67" "#d6e2ef" "#a6d7ff"
 ttk::style layout Compact.TMenubutton {
     CompactMenu.surface -sticky news -children {
@@ -194,43 +237,60 @@ pack .body.bar -fill x -padx 38
 
 frame .body.tools -background "#ffffff"
 ttk::entry .body.tools.query -width 19
-ttk::button .body.tools.find -style Quiet.TButton -text "Найти" -command findNext
-ttk::style configure Journal.TCheckbutton -background "#ffffff" -foreground "#152d46"
-ttk::style configure Compact.Journal.TCheckbutton -font CompactFont -padding 0
-ttk::checkbutton .body.tools.filter -style Journal.TCheckbutton -text "Замечания" -variable reportFilter -command filterReport
-ttk::button .body.tools.save -style Quiet.TButton -text "Экспорт…" -command exportReport
+ttk::button .body.tools.find -style JournalTool.TButton -text "Найти" -command findNext
+frame .body.tools.filters -background "#ffffff"
+ttk::button .body.tools.filters.all -style Current.JournalFilter.TButton -text "Все" \
+    -command {setReportFilter all}
+ttk::button .body.tools.filters.errors -style JournalFilter.TButton -text "Ошибки" \
+    -command {setReportFilter errors}
+ttk::button .body.tools.filter -style JournalFilter.TButton -text "Замечания" \
+    -command toggleRemarksFilter
+ttk::button .body.tools.copy -style JournalTool.TButton -text "Копировать описание" \
+    -command copyDescription
+ttk::button .body.tools.save -style JournalTool.TButton -text "Экспорт…" -command exportReport
 set toolsLayout ""
+proc journalToolWidgets {} {
+    return {query find filters filter copy save}
+}
 proc layoutTools {width} {
     global toolsLayout
     set requested 34
-    foreach widget {query find filter save} {
+    foreach widget [journalToolWidgets] {
         incr requested [winfo reqwidth .body.tools.$widget]
     }
-    set layout [expr {$width < $requested ? "compact" : "wide"}]
+    set layout [expr {$width >= 560 && $width >= $requested ? "wide" : "compact"}]
     if {$::windowLayout eq "compact"} {set layout minimal}
     if {$toolsLayout eq $layout} {return}
     set toolsLayout $layout
-    foreach widget {query find filter save} {grid forget .body.tools.$widget}
-    foreach column {0 1 2 3} {grid columnconfigure .body.tools $column -weight 0}
+    foreach widget [journalToolWidgets] {grid forget .body.tools.$widget}
+    foreach child {all errors} {grid forget .body.tools.filters.$child}
+    foreach column {0 1 2 3 4 5 6} {grid columnconfigure .body.tools $column -weight 0}
     grid columnconfigure .body.tools 0 -weight 1
     grid .body.tools.query -row 0 -column 0 -sticky ew -padx {4 2}
     grid .body.tools.find -row 0 -column 1 -padx {4 2}
     if {$layout eq "minimal"} {
-        grid .body.tools.filter -row 1 -column 0 -columnspan 2 -sticky w -padx {4 2}
+        # В узком окне оставляем только основной фильтр, чтобы не обрезать поиск.
+        grid .body.tools.filter -row 1 -column 0 -columnspan 2 -sticky ew -padx {4 2} -pady {4 0}
     } elseif {$layout eq "compact"} {
-        grid .body.tools.filter -row 1 -column 0 -sticky w -padx {4 2} -pady {4 0}
-        grid .body.tools.save -row 1 -column 1 -sticky e -padx {4 8} -pady {4 0}
+        grid .body.tools.filters -row 1 -column 0 -sticky w -padx {4 2} -pady {4 0}
+        grid .body.tools.filter -row 1 -column 1 -padx {2 2} -pady {4 0}
+        grid .body.tools.copy -row 1 -column 2 -sticky e -padx {4 2} -pady {4 0}
+        grid .body.tools.save -row 1 -column 3 -sticky e -padx {4 2} -pady {4 0}
     } else {
-        grid .body.tools.filter -row 0 -column 2 -padx {4 2}
-        grid .body.tools.save -row 0 -column 3 -padx {4 8}
+        grid .body.tools.filters -row 0 -column 2 -padx {8 2}
+        grid .body.tools.filter -row 0 -column 3 -padx {2 2}
+        grid .body.tools.copy -row 0 -column 4 -padx {4 2}
+        grid .body.tools.save -row 0 -column 5 -padx {4 8}
     }
+    grid .body.tools.filters.all -row 0 -column 0 -sticky w
+    grid .body.tools.filters.errors -row 0 -column 1 -sticky w -padx {2 0}
 }
 layoutTools $width
 bind .body.tools <Configure> {layoutTools %w}
 pack .body.tools -fill x -padx 38 -pady {0 6}
 bind .body.tools.query <Return> {findNext; break}
 bind . <Control-f> {focusSearch; break}
-set reportFilter 0
+set reportFilter "all"
 
 
 frame .body.report -background "#ffffff"
@@ -350,9 +410,11 @@ proc layoutWindow {width height} {
         .body.footer.status configure -font CompactFont
         .body.footer.stop configure -style Footer.Compact.TButton
         .body.tools.query configure -font CompactFont -width 10
-        .body.tools.find configure -style Compact.TButton
-        .body.tools.filter configure -style Compact.Journal.TCheckbutton
-        if {[string match .nav.* $focused] || $focused in {.body.bar.copy .body.bar.more .body.tools.save}} {
+        .body.tools.find configure -style Compact.JournalTool.TButton
+        .body.tools.copy configure -style Compact.JournalTool.TButton
+        .body.tools.save configure -style Compact.JournalTool.TButton
+        setReportFilter $::reportFilter
+        if {[string match .nav.* $focused] || $focused in {.body.bar.copy .body.bar.more .body.tools.copy .body.tools.save}} {
             focus .body.bar.actions
         }
     } else {
@@ -370,8 +432,10 @@ proc layoutWindow {width height} {
         .body.footer.status configure -font TkDefaultFont
         .body.footer.stop configure -style Footer.Quiet.TButton
         .body.tools.query configure -font TkDefaultFont -width 19
-        .body.tools.find configure -style Quiet.TButton
-        .body.tools.filter configure -style Journal.TCheckbutton
+        .body.tools.find configure -style JournalTool.TButton
+        .body.tools.copy configure -style JournalTool.TButton
+        .body.tools.save configure -style JournalTool.TButton
+        setReportFilter $::reportFilter
         if {$focused eq ".body.bar.actions"} {focus .body.bar.more}
         if {$focused eq ".body.bar.export"} {focus .body.tools.save}
         after idle placeCard
@@ -409,34 +473,309 @@ proc buildCompactMenu {} {
     $menu.journal add command -label "Отчёт для поддержки" -command openSupport
 }
 
+set journalEntries {}
+set journalEntrySeq 0
+set journalDescriptions [dict create]
+set activeOutput ""
+set activeCommand {}
+set activeMode check
+
 proc appendReport {value} {
     set report .body.report.text
     $report configure -state normal
-    set start [$report index end-1c]
     $report insert end $value
-    if {$::reportFilter} {filterFrom $start}
     $report see end
     $report configure -state disabled
 }
 
 proc filterFrom {start} {
-    set report .body.report.text
-    set line [$report index "$start linestart"]
-    $report tag remove hidden $line end
-    while {[$report compare $line < end-1c]} {
-        set next [$report index "$line +1 line"]
-        set value [$report get $line $next]
-        if {![regexp -nocase {ошиб|замечани|предупреж|недоступ|отклонени|несовпад|пропущ|не удалось|отмен|warning|error|fail|missing|denied|mismatch|^[?SM5DLUGTP.]{8,9} } $value]} {
-            $report tag add hidden $line $next
-        }
-        set line $next
-    }
+    applyJournalFilter
 }
 
 proc filterReport {} {
+    applyJournalFilter
+}
+
+proc journalToolStyle {kind active} {
+    set compact [expr {$::windowLayout eq "compact"}]
+    if {$kind eq "filter"} {
+        if {$active} {
+            return [expr {$compact ? "Compact.Current.JournalFilter.TButton" : "Current.JournalFilter.TButton"}]
+        }
+        return [expr {$compact ? "Compact.JournalFilter.TButton" : "JournalFilter.TButton"}]
+    }
+    return [expr {$compact ? "Compact.JournalTool.TButton" : "JournalTool.TButton"}]
+}
+
+proc toggleRemarksFilter {} {
+    global reportFilter
+    setReportFilter [expr {$reportFilter eq "remarks" ? "all" : "remarks"}]
+}
+
+proc setReportFilter {mode} {
+    global reportFilter
+    if {$mode ni {all remarks errors}} {set mode all}
+    set reportFilter $mode
+    if {[winfo exists .body.tools.filters.all]} {
+        .body.tools.filters.all configure -style [journalToolStyle filter [expr {$mode eq "all"}]]
+        .body.tools.filter configure -style [journalToolStyle filter [expr {$mode eq "remarks"}]]
+        .body.tools.filters.errors configure -style [journalToolStyle filter [expr {$mode eq "errors"}]]
+    }
+    applyJournalFilter
+}
+
+proc applyJournalFilter {} {
+    global reportFilter journalEntries
+    if {![winfo exists .body.report.text]} {return}
     set report .body.report.text
-    $report tag configure hidden -elide 1
-    if {$::reportFilter} {filterFrom 1.0} else {$report tag remove hidden 1.0 end}
+    foreach entry $journalEntries {
+        set id [dict get $entry id]
+        set severity [dict get $entry severity]
+        set range [$report tag ranges $id]
+        if {[llength $range] < 2} {continue}
+        set show [expr {
+            $reportFilter eq "all" ||
+            ($reportFilter eq "remarks" && $severity in {warning error}) ||
+            ($reportFilter eq "errors" && $severity eq "error")
+        }]
+        set hidden hidden$id
+        $report tag configure $hidden -elide [expr {$show ? 0 : 1}]
+        if {$show} {
+            $report tag remove $hidden {*}$range
+        } else {
+            $report tag add $hidden {*}$range
+        }
+    }
+}
+
+proc journalOperationTitle {arguments mode output} {
+    if {$mode eq "install"} {return "Установка зависимости"}
+    set operation [lindex $arguments 0]
+    if {$operation eq "smart"} {
+        set devices {}
+        foreach line [split $output "\n"] {
+            if {[regexp {^SMART (/dev/\S+)} $line -> device] && $device ni $devices} {
+                lappend devices $device
+            }
+        }
+        if {[llength $devices] == 1} {return "SMART [lindex $devices 0]"}
+        if {[llength $devices] > 1} {return "SMART накопителей ([llength $devices])"}
+    }
+    switch -- $operation {
+        check {return "Быстрая проверка"}
+        battery {return "Батарея и питание"}
+        smart {return "SMART накопителей"}
+        events {return "События ядра"}
+        kernel {return "Обновления ядра"}
+        full {return "Полная диагностика"}
+        integrity {return "Целостность пакетов"}
+        filesystem {return "Файловая система"}
+        memory {return "Тест оперативной памяти"}
+        health {return "История замеров батареи и дисков"}
+        boot {return "Загрузка и системные службы"}
+        support {return "Отчёт для поддержки"}
+        --help {return "Команды терминала"}
+        default {return "SystemCare"}
+    }
+}
+
+proc journalUsefulLines {output} {
+    set lines {}
+    foreach raw [split $output "\n"] {
+        set line [string trim $raw]
+        if {$line eq "" || [string match @systemcare:* $line]} {continue}
+        set first [string index $line 0]
+        if {$first eq "\{" || $first eq "\}" || $first eq "\[" || $first eq "\]" || $first eq "\""} {continue}
+        if {[string length $line] > 220} {set line "[string range $line 0 216]…"}
+        lappend lines $line
+    }
+    return $lines
+}
+
+proc journalSmartSummary {output} {
+    set messages {}
+    foreach {all message} [regexp -all -inline { "string"[ \t]*:[ \t]*"([^"]*)"} $output] {
+        if {$message eq ""} {continue}
+        if {[string first "Permission denied" $message] >= 0} {
+            set message "Нет прав доступа к устройству."
+        } elseif {[string first "Operation not permitted" $message] >= 0} {
+            set message "Операция с устройством запрещена системой."
+        } elseif {[string first "failed" $message] >= 0 && [string first "open device" $message] >= 0} {
+            set message "Не удалось открыть устройство."
+        }
+        if {$message ni $messages} {lappend messages $message}
+    }
+    if {[llength $messages]} {return [join [lrange $messages 0 2] "\n"]}
+    return "SMART не смог прочитать данные накопителя. Подробности доступны ниже."
+}
+
+proc journalSummary {arguments output exitStatus mode} {
+    if {$mode eq "cancel"} {return "Операция отменена пользователем. Неполный результат сохранён в журнале."}
+    set operation [lindex $arguments 0]
+    set lines [journalUsefulLines $output]
+    switch -- $operation {
+        smart {return [journalSmartSummary $output]}
+        full {
+            set index [lsearch -exact $lines "=== Итоги ==="]
+            if {$index >= 0} {
+                set findings {}
+                foreach line [lrange $lines [expr {$index + 1}] end] {
+                    if {[string first ": выполнено" $line] < 0} {lappend findings $line}
+                }
+                if {[llength $findings]} {
+                    return "Есть этапы, требующие внимания:\n[join [lrange $findings 0 4] "\n"]"
+                }
+                return "Все этапы полной диагностики завершены без замечаний."
+            }
+        }
+        integrity {
+            foreach line $lines {
+                if {[string first "Записей об отклонениях" $line] >= 0 ||
+                    [string first "отклонений не найдено" $line] >= 0 ||
+                    [string first "Часть данных недоступна" $line] >= 0} {
+                    return $line
+                }
+            }
+        }
+        filesystem {
+            foreach line $lines {
+                if {[string first "Корневая файловая система" $line] >= 0 ||
+                    [string first "Файловая система" $line] >= 0 ||
+                    [string first "Свободно" $line] >= 0} {
+                    return $line
+                }
+            }
+        }
+        health {
+            set saved [expr {[string first "Замер сохранён." $output] >= 0}]
+            set devices 0
+            foreach line $lines {
+                if {[regexp {^=== .+ ===$} $line]} {incr devices}
+            }
+            if {$saved && $devices} {return "Замер сохранён. Устройств в выборке: $devices."}
+            if {$saved} {return "Замер сохранён."}
+        }
+        events {
+            if {$exitStatus == 0 && [llength $lines]} {
+                return "Предупреждения и ошибки ядра за период выведены. Подробности — в технических данных."
+            }
+        }
+        --help {return "Справочник команд и параметров SystemCare открыт ниже."}
+    }
+    if {![llength $lines]} {return "Операция завершена без вывода."}
+    if {[expr {$exitStatus != 0}]} {return [lindex $lines end]}
+    return [join [lrange $lines [expr {max(0, [llength $lines] - 3)}] end] "\n"]
+}
+
+proc journalSeverity {output exitStatus mode} {
+    if {$mode eq "cancel"} {return warning}
+    if {$exitStatus == 3} {return warning}
+    if {$exitStatus != 0} {return error}
+    set cleanPattern {не найдено|не обнаружено|отклонений нет|замечаний нет}
+    if {[regexp -nocase {ошиб|замечани|предупрежд|warning|error|недоступ|пропущ|неполн|отклонени|не удалось} $output] &&
+        ![regexp -nocase $cleanPattern $output]} {
+        return warning
+    }
+    return ok
+}
+
+proc journalBadge {severity} {
+    switch -- $severity {
+        error {return "✕ Ошибка"}
+        warning {return "⚠ Требует внимания"}
+        default {return "✓ Готово"}
+    }
+}
+
+proc renderJournalEntry {arguments output exitStatus failed {mode check}} {
+    global journalEntries journalEntrySeq journalDescriptions reportFilter
+    set report .body.report.text
+    if {[$report get 1.0 end-1c] eq ""} {
+        set journalEntries {}
+        set journalEntrySeq 0
+        set journalDescriptions [dict create]
+    }
+    incr journalEntrySeq
+    set id entry$journalEntrySeq
+    set techTag tech$journalEntrySeq
+    set toggleTag toggle$journalEntrySeq
+    set toggleOpenTag toggleOpen$journalEntrySeq
+    set toggleClosedTag toggleClosed$journalEntrySeq
+    set severity [journalSeverity $output $exitStatus $mode]
+    if {$failed && $severity eq "ok"} {set severity error}
+    set title [journalOperationTitle $arguments $mode $output]
+    set summary [journalSummary $arguments $output $exitStatus $mode]
+    if {$summary eq ""} {set summary "Операция завершена."}
+    set description "$title\n$summary"
+    if {$exitStatus != 0} {append description "\nКод выхода: $exitStatus"}
+
+    $report configure -state normal
+    if {[$report index end-1c] ne "1.0"} {$report insert end "\n"}
+    set entryStart [$report index end-1c]
+    $report insert end "$title  ·  " [list $id head$id]
+    $report insert end "[journalBadge $severity]\n" [list $id badge$id severity_$severity]
+    $report insert end "$summary\n" [list $id body$id severity_$severity]
+    if {$exitStatus != 0} {
+        $report insert end "Код выхода: $exitStatus\n" [list $id meta$id]
+    }
+    $report insert end "\n  ▸ Показать технические данные\n" \
+        [list $id $toggleTag $toggleClosedTag]
+    $report insert end "  ▴ Скрыть технические данные\n" \
+        [list $id $toggleTag $toggleOpenTag]
+    set technical "  $ systemcare [join $arguments { }]\n  Код выхода: $exitStatus\n  Технические данные:\n"
+    if {[string trim $output] eq ""} {
+        append technical "  Вывод отсутствует."
+    } else {
+        foreach line [split [string trimright $output "\n"] "\n"] {
+            append technical "  $line\n"
+        }
+    }
+    $report insert end $technical [list $id $techTag]
+    set entryEnd [$report index end-1c]
+    $report tag configure head$id -font JournalTitleFont -foreground "#163651" -spacing1 10
+    $report tag configure badge$id -font JournalTitleFont
+    $report tag configure body$id -font JournalBodyFont -foreground "#294a65" -lmargin1 2 -lmargin2 2
+    $report tag configure meta$id -font JournalBodyFont -foreground "#6a7e91" -lmargin1 2
+    $report tag configure severity_ok -foreground "#1d6c49"
+    $report tag configure severity_warning -foreground "#8a5a00"
+    $report tag configure severity_error -foreground "#9b2c2c"
+    $report tag configure $toggleTag -foreground "#17649b" -underline 1 -lmargin1 2
+    $report tag configure $toggleOpenTag -elide 1
+    $report tag configure $toggleClosedTag -elide 0
+    $report tag configure $techTag -font JournalTechFont -foreground "#52677d" -background "#f7f9fc" \
+        -lmargin1 16 -lmargin2 16 -spacing1 4 -spacing3 4 -elide 1
+    $report tag bind $toggleTag <Button-1> [list toggleJournalTech $journalEntrySeq]
+    $report tag raise $toggleTag
+    $report configure -state disabled
+    lappend journalEntries [dict create id $id severity $severity start $entryStart end $entryEnd]
+    dict set journalDescriptions $id $description
+    applyJournalFilter
+    $report see end
+}
+
+proc toggleJournalTech {sequence} {
+    set report .body.report.text
+    set techTag tech$sequence
+    set toggleOpenTag toggleOpen$sequence
+    set toggleClosedTag toggleClosed$sequence
+    set open [expr {![$report tag cget $techTag -elide]}]
+    $report configure -state normal
+    $report tag configure $techTag -elide [expr {$open ? 1 : 0}]
+    $report tag configure $toggleOpenTag -elide [expr {$open ? 1 : 0}]
+    $report tag configure $toggleClosedTag -elide [expr {$open ? 0 : 1}]
+    $report configure -state disabled
+    set range [$report tag ranges $techTag]
+    if {[llength $range] >= 2 && !$open} {$report see [lindex $range 0]}
+}
+
+proc journalIndexHidden {index} {
+    set report .body.report.text
+    foreach tag [$report tag names $index] {
+        if {[string match hidden* $tag] || ([string match tech* $tag] && [$report tag cget $tag -elide])} {
+            return 1
+        }
+    }
+    return 0
 }
 
 proc findNext {} {
@@ -446,8 +785,30 @@ proc findNext {} {
     set last [$report tag ranges hit]
     set from 1.0
     if {[llength $last]} {set from [lindex $last 1]}
-    set result [$report search -nocase -count length -- $query $from end]
-    if {$result eq "" && $from ne "1.0"} {set result [$report search -nocase -count length -- $query 1.0 $from]}
+    set result ""
+    set length 0
+    set searchFrom $from
+    for {set attempt 0} {$attempt < 500} {incr attempt} {
+        set found [$report search -nocase -count length -- $query $searchFrom end]
+        if {$found eq ""} {break}
+        if {![journalIndexHidden $found]} {
+            set result $found
+            break
+        }
+        set searchFrom "$found + [expr {max(1, $length)}] chars"
+    }
+    if {$result eq "" && $from ne "1.0"} {
+        set searchFrom 1.0
+        for {set attempt 0} {$attempt < 500} {incr attempt} {
+            set found [$report search -nocase -count length -- $query $searchFrom $from]
+            if {$found eq ""} {break}
+            if {![journalIndexHidden $found]} {
+                set result $found
+                break
+            }
+            set searchFrom "$found + [expr {max(1, $length)}] chars"
+        }
+    }
     $report tag remove hit 1.0 end
     if {$result eq ""} {
         bell
@@ -477,6 +838,35 @@ proc copyJournal {} {
     clipboard append [.body.report.text get 1.0 end-1c]
 }
 
+proc currentJournalEntry {} {
+    set report .body.report.text
+    foreach index [list insert "insert -1c"] {
+        if {[$report compare $index < 1.0]} {continue}
+        foreach tag [$report tag names $index] {
+            if {[regexp {^entry[0-9]+$} $tag]} {return $tag}
+        }
+    }
+    return ""
+}
+
+proc copyDescription {} {
+    global journalDescriptions status
+    set report .body.report.text
+    set selection [$report tag ranges sel]
+    if {[llength $selection] >= 2} {
+        set value [$report get [lindex $selection 0] [lindex $selection 1]]
+    } else {
+        set entry [currentJournalEntry]
+        set value [expr {$entry ne "" && [dict exists $journalDescriptions $entry] ? [dict get $journalDescriptions $entry] : ""}]
+        if {$value eq ""} {
+            set value [$report get 1.0 end-1c]
+        }
+    }
+    clipboard clear
+    clipboard append [string trim $value]
+    set status "Описание скопировано."
+}
+
 proc exportReport {} {
     global status
     set path [tk_getSaveFile -parent . -title "Экспорт журнала" -initialfile systemcare.log \
@@ -490,42 +880,53 @@ proc exportReport {} {
     }
 }
 
+proc checkListRow {id caption command primary} {
+    frame .checks.row_$id -background "#ffffff"
+    set style [expr {$primary ? "CheckListPrimary.TButton" : "CheckList.TButton"}]
+    ttk::button .checks.$id -style $style -text $caption -command $command
+    pack .checks.$id -in .checks.row_$id -fill x -expand 1
+    return .checks.$id
+}
+
 proc openChecks {} {
     if {[winfo exists .checks]} {raise .checks; return}
     toplevel .checks
     wm title .checks "Расширенные проверки"
     wm transient .checks .
     .checks configure -background "#eef3f9"
+    wm resizable .checks 0 0
     label .checks.title -text "Расширенные проверки" -font SectionFont \
         -anchor w -background "#eef3f9" -foreground "#152d46"
     pack .checks.title -fill x -padx 20 -pady {16 10}
+    frame .checks.list -background "#ffffff" -highlightthickness 1 \
+        -highlightbackground "#d4e0ec" -highlightcolor "#d4e0ec"
+    pack .checks.list -fill x -padx 20 -pady {0 12}
     foreach {id caption command} $::advancedChecks {
-        set style Quiet.TButton
-        if {$id eq "full"} {set style Primary.TButton}
-        ttk::button .checks.$id -style $style -text $caption -command [list launchCheck $command]
-        pack .checks.$id -fill x -padx 20 -pady {0 7}
+        set primary [expr {$id eq "full"}]
+        checkListRow $id $caption [list launch $command] $primary
+        pack .checks.row_$id -in .checks.list -fill x
     }
-    ttk::button .checks.scrub -style Quiet.TButton -text "Проверка структуры файловой системы" -command {
+    checkListRow scrub "Проверка структуры файловой системы" {
         destroy .checks
         openScrub
-    }
-    pack .checks.scrub -fill x -padx 20 -pady {0 7}
-    ttk::button .checks.reports -style Quiet.TButton -text "История проверок" -command {
+    } 0
+    pack .checks.row_scrub -in .checks.list -fill x
+    checkListRow reports "История проверок" {
         destroy .checks
         openReports
-    }
-    pack .checks.reports -fill x -padx 20 -pady {0 7}
-    ttk::button .checks.schedule -style Quiet.TButton -text "Расписание фоновых проверок" -command {
+    } 0
+    pack .checks.row_reports -in .checks.list -fill x
+    checkListRow schedule "Расписание фоновых проверок" {
         destroy .checks
         openSchedule
-    }
-    pack .checks.schedule -fill x -padx 20 -pady {0 7}
-    ttk::button .checks.support -style Quiet.TButton -text "Отчёт для поддержки" -command {
+    } 0
+    pack .checks.row_schedule -in .checks.list -fill x
+    checkListRow support "Отчёт для поддержки" {
         destroy .checks
         openSupport
-    }
-    pack .checks.support -fill x -padx 20 -pady {0 7}
-    ttk::button .checks.close -style Quiet.TButton -text "Закрыть" -command {destroy .checks}
+    } 0
+    pack .checks.row_support -in .checks.list -fill x
+    ttk::button .checks.close -style JournalTool.TButton -text "Закрыть" -command {destroy .checks}
     pack .checks.close -anchor e -padx 20 -pady {0 14}
 }
 
@@ -1047,21 +1448,24 @@ proc locateTool {name} {
 
 proc launch {arguments} {
     global env
-    appendReport "\n$ systemcare [join $arguments]\n"
     startJob [list $env(SYSTEMCARE_EXECUTABLE) {*}$arguments] check $arguments
 }
 
 proc startJob {command mode arguments} {
     global status controls activeJob activeGroup activePartial activeDependency cancelled
+    global activeOutput activeCommand activeMode
     if {$activeJob ne ""} {return}
     set wrapper {}
     set activeGroup {}
+    set activeOutput ""
+    set activeCommand $arguments
+    set activeMode $mode
     if {$mode ne "install" && [locateTool setsid] ne "" && [locateTool kill] ne ""} {
         set wrapper [list [locateTool setsid]]
     }
     if {[catch {open [list | {*}$wrapper [locateTool env] SYSTEMCARE_GUI_JOB=1 {*}$command 2>@1] r} channel]} {
         set status "Не удалось запустить операцию"
-        appendReport "$channel\n"
+        renderJournalEntry $arguments $channel 1 1 $mode
         return
     }
     set activeJob $channel
@@ -1074,6 +1478,18 @@ proc startJob {command mode arguments} {
     if {$activeGroup ne ""} {setStopEnabled 1}
     fconfigure $channel -encoding utf-8 -blocking 0
     fileevent $channel readable [list readReport $channel $mode $arguments]
+}
+
+proc jobExitStatus {failed options} {
+    if {!$failed} {return 0}
+    if {[dict exists $options -errorcode]} {
+        set errorCode [dict get $options -errorcode]
+        if {[lindex $errorCode 0] eq "CHILDSTATUS"} {
+            set value [lindex $errorCode end]
+            if {[string is integer -strict $value]} {return $value}
+        }
+    }
+    return 1
 }
 
 proc cancelJob {} {
@@ -1099,6 +1515,7 @@ proc killRemaining {job group} {
 
 proc readReport {channel mode arguments} {
     global status controls env activeJob activeGroup activePartial activeDependency cancelled
+    global activeOutput activeCommand activeMode
     while {[gets $channel line] >= 0} {
         if {[regexp {^@systemcare:partial:([0-9]+-[0-9]+)$} $line -> id]} {
             set activePartial $id
@@ -1109,43 +1526,59 @@ proc readReport {channel mode arguments} {
                 [regexp {^=== (.+) ===$} $line -> stage]} {
                 set status $stage
             }
-            appendReport "$line\n"
+            append activeOutput "$line\n"
         }
     }
     if {![eof $channel]} {return}
     fileevent $channel readable {}
     fconfigure $channel -blocking 1
     set failed [catch {close $channel} message options]
+    set exitStatus [jobExitStatus $failed $options]
+    set output $activeOutput
+    set operationArguments $activeCommand
+    set operationMode $activeMode
+    set partial $activePartial
+    set dependency $activeDependency
+    set wasCancelled $cancelled
+
     set activeJob {}
-    if {$cancelled && $activeGroup ne ""} {
+    if {$wasCancelled && $activeGroup ne ""} {
         catch {exec [locateTool kill] -KILL -- -$activeGroup}
     }
     set activeGroup {}
     setStopEnabled 0
     foreach control $controls {$control state !disabled}
-    if {$cancelled} {
+
+    if {$wasCancelled} {
         set status "Проверка отменена"
-        if {$activePartial ne ""} {
-            catch {exec $env(SYSTEMCARE_EXECUTABLE) reports --finish-cancelled $activePartial 2>@1} saved
-            appendReport "$saved\n"
+        if {$partial ne ""} {
+            catch {exec $env(SYSTEMCARE_EXECUTABLE) reports --finish-cancelled $partial 2>@1} saved
+            if {$saved ne ""} {append output "$saved\n"}
         }
-    } elseif {$mode eq "install"} {
+        renderJournalEntry $operationArguments $output $exitStatus 1 cancel
+    } elseif {$operationMode eq "install"} {
+        renderJournalEntry $operationArguments $output $exitStatus $failed install
         if {$failed} {
-            set errorCode [dict get $options -errorcode]
+            set errorCode {}
+            if {[dict exists $options -errorcode]} {set errorCode [dict get $options -errorcode]}
             if {[lindex $errorCode 0] eq "CHILDSTATUS" && [lindex $errorCode 2] eq "126"} {
                 set status "Установка отменена при запросе прав."
             } else {
                 set status "Установка не завершилась. Подробности в журнале."
             }
         } else {
-            launch $arguments
+            # После успешной установки повторяем исходную операцию.
+            launch $operationArguments
         }
-    } elseif {$failed} {
-        set status "Проверка завершилась с замечаниями. Подробности в журнале."
-        if {$activeDependency ne ""} {offerDependency $activeDependency $arguments}
     } else {
-        set status "Готово"
-        if {$activeDependency ne ""} {offerDependency $activeDependency $arguments}
+        renderJournalEntry $operationArguments $output $exitStatus $failed $operationMode
+        if {$failed} {
+            set status "Проверка завершилась с замечаниями. Подробности в журнале."
+            if {$dependency ne ""} {offerDependency $dependency $operationArguments}
+        } else {
+            set status "Готово"
+            if {$dependency ne ""} {offerDependency $dependency $operationArguments}
+        }
     }
 }
 

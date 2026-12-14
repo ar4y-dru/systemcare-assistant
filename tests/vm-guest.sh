@@ -3,22 +3,30 @@ set -eu
 trap 'code=$?; echo "SYSTEMCARE_VM_EXIT=$code"; systemctl poweroff --no-block || true' EXIT
 echo "Guest kernel: $(uname -r)"
 if [ -e /etc/systemcare-test-kernels ]; then
-  old=linux-image-6.12.116+deb13-amd64
-  backup=linux-image-6.12.117+deb13-amd64
-  newest=linux-image-6.12.118+deb13-amd64
+  {
+    IFS= read -r old_release
+    IFS= read -r backup_release
+    IFS= read -r newest_release
+  } </etc/systemcare-test-kernel-versions
+  test -n "$old_release"
+  test -n "$backup_release"
+  test -n "$newest_release"
+  old=linux-image-$old_release
+  backup=linux-image-$backup_release
+  newest=linux-image-$newest_release
   if [ -e /var/tmp/systemcare-kernel-removed ]; then
-    test "$(uname -r)" = "6.12.117+deb13-amd64"
+    test "$(uname -r)" = "$backup_release"
     dpkg-query -s "$backup" | grep -qx 'Status: install ok installed'
     dpkg-query -s "$newest" | grep -qx 'Status: install ok installed'
     if dpkg-query -s "$old" 2>/dev/null | grep -qx 'Status: install ok installed'; then exit 1; fi
     if [ -e /etc/systemcare-test-grub ]; then
-      grep -q 'BOOT_IMAGE=/boot/vmlinuz-6.12.117+deb13-amd64' /proc/cmdline
+      grep -q "BOOT_IMAGE=/boot/vmlinuz-$backup_release" /proc/cmdline
       echo SYSTEMCARE_GRUB_REBOOT_PASS
     fi
     echo SYSTEMCARE_KERNEL_REBOOT_PASS
     exit 0
   fi
-  test "$(uname -r)" = "6.12.118+deb13-amd64"
+  test "$(uname -r)" = "$newest_release"
   if [ -e /etc/systemcare-test-grub ]; then
     cat >/etc/default/grub <<'GRUB'
 GRUB_DEFAULT=saved
@@ -30,7 +38,7 @@ GRUB_DISABLE_OS_PROBER=true
 GRUB
     grub-install --target=i386-pc /dev/vda
     update-grub
-    grep -Fq '6.12.116+deb13-amd64' /boot/grub/grub.cfg
+    grep -Fq "$old_release" /boot/grub/grub.cfg
     systemd-run --unit=systemcare-test-failed.service --wait /bin/false || true
     logger -p user.err -- 'systemcare isolated boot error fixture'
     journalctl --sync
@@ -91,12 +99,12 @@ _, status = os.waitpid(pid, 0)
 raise SystemExit(os.waitstatus_to_exitcode(status))
 PY
   if dpkg-query -s "$old" 2>/dev/null | grep -qx 'Status: install ok installed'; then exit 1; fi
-  test -s /boot/vmlinuz-6.12.117+deb13-amd64
-  test -s /boot/initrd.img-6.12.117+deb13-amd64
+  test -s "/boot/vmlinuz-$backup_release"
+  test -s "/boot/initrd.img-$backup_release"
   if [ -e /etc/systemcare-test-grub ]; then
-    if grep -F '6.12.116+deb13-amd64' /boot/grub/grub.cfg; then exit 1; fi
+    if grep -F "$old_release" /boot/grub/grub.cfg; then exit 1; fi
     uuid=$(findmnt --noheadings --output UUID /)
-    grub-reboot "gnulinux-advanced-$uuid>gnulinux-6.12.117+deb13-amd64-advanced-$uuid"
+    grub-reboot "gnulinux-advanced-$uuid>gnulinux-$backup_release-advanced-$uuid"
   fi
   touch /var/tmp/systemcare-kernel-removed
   echo SYSTEMCARE_KERNEL_REMOVAL_PASS
@@ -201,6 +209,9 @@ as_user systemcare schedule --systemd remove weekly-mon-0741
 as_user systemcare schedule --cron add monthly 31 06:17
 as_user systemcare schedule --cron list | grep -F monthly-31-0617
 as_user systemcare schedule --cron remove monthly-31-0617
+as_user systemcare schedule --cron add monthly last 06:18
+as_user systemcare schedule --cron list | grep -F monthly-last-0618
+as_user systemcare schedule --cron remove monthly-last-0618
 set +x
 echo "Waiting for both scheduled jobs at $time"
 for attempt in $(seq 1 145); do

@@ -4,7 +4,8 @@ pkgrel=1
 pkgdesc='SystemCareAssistant Linux diagnostics'
 arch=('x86_64')
 url='https://github.com/ar4y-dru/systemcare-assistant'
-depends=('tk' 'hicolor-icon-theme')
+depends=('tk' 'hicolor-icon-theme' 'gtk4')
+license=('MIT')
 options=('!strip' '!debug')
 
 package() {

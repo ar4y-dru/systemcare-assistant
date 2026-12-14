@@ -33,8 +33,16 @@ if [ -s /guest/boot/systemcare-kernel ]; then
   touch /guest/etc/systemcare-require-xfs
 fi
 if [ "${VM_MODE:-}" = kernels ] || [ "${VM_MODE:-}" = grub ]; then
-  kernel=/guest/boot/vmlinuz-6.12.118+deb13-amd64
-  initrd=/guest/boot/initrd.img-6.12.118+deb13-amd64
+  releases=$(find /guest/boot -maxdepth 1 -type f -name 'vmlinuz-*' -printf '%f\n' | sed 's/^vmlinuz-//' | sort -V)
+  old_release=$(printf '%s\n' "$releases" | head -n 1)
+  backup_release=$(printf '%s\n' "$releases" | tail -n 2 | head -n 1)
+  newest_release=$(printf '%s\n' "$releases" | tail -n 1)
+  test -n "$old_release"
+  test -n "$backup_release"
+  test -n "$newest_release"
+  printf '%s\n%s\n%s\n' "$old_release" "$backup_release" "$newest_release" >/guest/etc/systemcare-test-kernel-versions
+  kernel=/guest/boot/vmlinuz-$newest_release
+  initrd=/guest/boot/initrd.img-$newest_release
   touch /guest/etc/systemcare-test-kernels
   if [ "${VM_MODE:-}" = grub ]; then touch /guest/etc/systemcare-test-grub; fi
 elif [ "${VM_MODE:-}" = ext ]; then
@@ -81,7 +89,7 @@ if [ "${VM_MODE:-}" = grub ]; then
   grep -q SYSTEMCARE_GRUB_REBOOT_PASS reboot.log
 elif [ "${VM_MODE:-}" = kernels ]; then
   grep -q SYSTEMCARE_KERNEL_REMOVAL_PASS vm.log
-  boot_vm /guest/boot/vmlinuz-6.12.117+deb13-amd64 /guest/boot/initrd.img-6.12.117+deb13-amd64 reboot.log
+  boot_vm /guest/boot/vmlinuz-$backup_release /guest/boot/initrd.img-$backup_release reboot.log
   grep -q SYSTEMCARE_KERNEL_REBOOT_PASS reboot.log
 else
   grep -q SYSTEMCARE_VM_TESTS_PASS vm.log

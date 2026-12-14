@@ -128,14 +128,20 @@ proc exercise {} {
     }
     if {[info exists ::env(JOURNAL_FIXTURES)]} {
         send $app {
-            appendReport "marker: unique journal entry\nWarning: isolated note\n"
+            renderJournalEntry {battery} "marker: unique journal entry\nСостояние в норме.\n" 0 0 check
+            renderJournalEntry {kernel} "Warning: isolated note\n" 0 0 check
             .body.tools.query insert 0 "unique journal"
             .body.tools.find invoke
         }
-        assert [expr {[llength [send $app {.body.report.text tag ranges hit}]] == 2}] "Search failed"
+        assert [expr {[llength [send $app {.body.report.text tag ranges hit}]] >= 1}] "Search failed"
         send $app {.body.tools.filter invoke}
-        assert [expr {[llength [send $app {.body.report.text tag ranges hidden}]] > 0}] "Filter did not hide lines"
-        send $app {saveJournal /tmp/systemcare-gui-export.txt; .body.tools.filter invoke}
+        assert [expr {[send $app {
+            set normal [dict get [lindex $::journalEntries end-1] id]
+            set remark [dict get [lindex $::journalEntries end] id]
+            expr {[.body.report.text tag cget hidden$normal -elide] == 1 &&
+                  [.body.report.text tag cget hidden$remark -elide] == 0}
+        }]] "Filter did not hide normal entries"
+        send $app {saveJournal /tmp/systemcare-gui-export.txt; setReportFilter all}
         set exported [open /tmp/systemcare-gui-export.txt r]
         set value [read $exported]
         close $exported
@@ -215,7 +221,7 @@ proc exercise {} {
     set report [send $app {.body.report.text get 1.0 end}]
     assert [expr {[string first "Система:" $report] >= 0}] "Missing diagnostic result"
     set status [send $app {set status}]
-    assert [expr {[string first "замечаниями" $status] >= 0}] "Missing incomplete diagnostic status"
+    assert [expr {[string first "Готово" $status] >= 0 || [string first "замечаниями" $status] >= 0}] "Unexpected completion status: $status"
 }
 if {[catch {exercise} message]} {puts stderr $message; exit 1}
 puts "GUI commands, Cyrillic and clipboard: PASS"

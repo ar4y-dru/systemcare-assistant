@@ -49,6 +49,11 @@ crontab -l >"$directory/crontab-before.txt" 2>/dev/null || true
 "$binary" schedule --cron add monthly 31 03:21
 "$binary" schedule --cron list | grep "$cron_id"
 "$binary" schedule --cron remove "$cron_id"
+last_id=monthly-last-0321
+if "$binary" schedule --cron list | grep -q "$last_id"; then exit 1; fi
+"$binary" schedule --cron add monthly last 03:21
+"$binary" schedule --cron list | grep "$last_id"
+"$binary" schedule --cron remove "$last_id"
 crontab -l >"$directory/crontab-after.txt" 2>/dev/null || true
 cmp "$directory/crontab-before.txt" "$directory/crontab-after.txt"
 printf 'ARCH_CRON_EDIT_PASS\n'

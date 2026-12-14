@@ -31,7 +31,8 @@ SMART накопителей, оперативная память, целост�
 операцию. После установки найдите **SystemCareAssistant** в общем меню приложений
 или через системный поиск.
 Пакетный менеджер установит Tcl/Tk из репозиториев и удалит ярлык при удалении
-программы. Графический интерфейс работает в X11 или в Wayland с включённым XWayland.
+программы. Графический интерфейс работает в X11, Wayland через XWayland, а установочные
+пакеты также включают нативный GTK4-интерфейс: `systemcare gui --wayland`.
 В openSUSE установщик может запросить подтверждение установки локального RPM
 без подписи.
 
@@ -43,7 +44,7 @@ SMART накопителей, оперативная память, целост�
 
 ## Запуск из переносимого архива
 
-Архив `systemcare-linux-x86_64.zip` содержит один исполняемый файл `systemcare`.
+Архив `systemcare-linux-x86_64.zip` содержит исполняемый файл `systemcare` и `LICENSE`.
 Распакуйте архив в отдельную папку с сохранением Unix-прав (проверено с `bsdtar` на Arch):
 
 ```sh
@@ -57,6 +58,19 @@ bsdtar -xf systemcare-linux-x86_64.zip
 В узком или низком окне команды находятся в меню «Проверки», экспорт остаётся
 отдельной кнопкой, а `Ctrl+F` открывает поиск по журналу.
 
+## Расписание
+
+Ежемесячная проверка на конкретную дату задаётся числом от 1 до 31. Если нужен
+запуск в последний день каждого месяца независимо от его длины, используйте
+`last`:
+
+```sh
+systemcare schedule add monthly last 09:00
+```
+
+Для cron SystemCareAssistant добавляет защиту от запуска 28–31 числа в месяце,
+где этот день не является последним.
+
 ## Сборка и проверки
 
 Из корня проекта в PowerShell с Docker и Python 3 (архив сначала собираем отдельно
@@ -64,7 +78,7 @@ bsdtar -xf systemcare-linux-x86_64.zip
 
 ```powershell
 docker build --platform linux/amd64 --target binary --output type=local,dest=target/staging .
-python scripts/package-linux-zip.py target/staging/systemcare target/staging/systemcare-linux-x86_64.zip
+python scripts/package-linux-zip.py target/staging/systemcare target/staging/systemcare-linux-x86_64.zip --license LICENSE
 .\tests\matrix.ps1 -Output target/staging -ReuseBinary
 ```
 
@@ -72,7 +86,8 @@ python scripts/package-linux-zip.py target/staging/systemcare target/staging/sys
 Debian, Ubuntu, Fedora, openSUSE и Alpine. Скрипт упаковки сохраняет права `0755`
 и создаёт одинаковый ZIP при повторной упаковке того же бинарника в той же среде.
 
-Установочные пакеты собираются из того же бинарника. Версия берётся из `Cargo.toml`.
+Установочные пакеты используют отдельный релизный бинарник с включённым GTK4
+Wayland-интерфейсом. Версия берётся из `Cargo.toml`.
 
 ```powershell
 docker build --platform linux/amd64 --target packages --output type=local,dest=target/packages .
@@ -115,3 +130,7 @@ docker run --rm --network none -e VM_MODE=release `
 - [ ] Повторить проверку компактного окна и экспорта в пользовательской сессии Hyprland.
       Предыдущая сборка от 27.11.2026 проверена на Xvfb и на Arch/Sway с XWayland при 200%.
 - [ ] Сверить SMART с `smartctl` на физическом SATA-накопителе, когда он будет доступен.
+
+## Лицензия
+
+Проект распространяется по лицензии MIT. Полный текст находится в [LICENSE](LICENSE).

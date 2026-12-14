@@ -11,7 +11,7 @@ Section: admin
 Priority: optional
 Architecture: amd64
 Maintainer: SystemCareAssistant <320479354+ar4y-dru@users.noreply.github.com>
-Depends: tk, hicolor-icon-theme
+Depends: tk, hicolor-icon-theme, libgtk-4-1
 Homepage: https://github.com/ar4y-dru/systemcare-assistant
 Description: SystemCareAssistant Linux diagnostics
  Check system and hardware health and manage diagnostic reports.
