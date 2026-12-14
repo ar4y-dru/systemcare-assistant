@@ -25,12 +25,21 @@ pub fn report(percent: u8, stage: &str) {
         let (start, end) = spans.borrow().last().copied().unwrap_or((0, 100));
         map_percent(percent, start, end)
     });
-    let shown = LAST_PERCENT
-        .try_update(Ordering::Relaxed, Ordering::Relaxed, |last| {
-            Some(last.max(requested))
-        })
-        .unwrap_or(requested)
-        .max(requested);
+    let mut shown = LAST_PERCENT.load(Ordering::Relaxed);
+    while shown < requested {
+        match LAST_PERCENT.compare_exchange_weak(
+            shown,
+            requested,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => {
+                shown = requested;
+                break;
+            }
+            Err(actual) => shown = actual,
+        }
+    }
     eprintln!("@systemcare:progress:{shown}:{stage}");
 }
 

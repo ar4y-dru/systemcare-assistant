@@ -84,9 +84,15 @@ impl<'a> PacmanIntegrity<'a> {
 fn pacman_has_integrity_warning(line: &str) -> bool {
     let line = line.trim();
     // A missing repository database doesn't affect this local installed-package check.
-    !line.is_empty()
-        && !(line.starts_with("warning: database file for '")
-            && line.ends_with("' does not exist (use '-Sy' to download)"))
+    if line.is_empty() {
+        return false;
+    }
+    if line.starts_with("warning: database file for '")
+        && line.ends_with("' does not exist (use '-Sy' to download)")
+    {
+        return false;
+    }
+    true
 }
 
 fn pacman_altered_files(line: &str) -> Option<u64> {
