@@ -180,6 +180,9 @@ frame .nav -background "#eef3f9"
 frame .body -background "#eef3f9"
 set windowLayout ""
 set searchVisible 0
+set progressStage "Подготовка"
+set progressValue 0
+set progressHideToken 0
 pack .nav -side left -fill y -padx {12 0} -pady 12
 pack .body -side left -fill both -expand 1
 
@@ -292,6 +295,52 @@ bind .body.tools.query <Return> {findNext; break}
 bind . <Control-f> {focusSearch; break}
 set reportFilter "all"
 
+proc showProgress {percent stage} {
+    incr ::progressHideToken
+    set token $::progressHideToken
+    if {$percent < 0} {set percent 0}
+    if {$percent > 100} {set percent 100}
+    set ::progressValue $percent
+    set ::progressStage [format "%s · %d%%" $stage $percent]
+    .body.progress.bar configure -style Drive.Progress.Horizontal.TProgressbar
+    if {[winfo manager .body.progress] eq ""} {
+        pack .body.progress -before .body.report -fill x
+    }
+    if {$::windowLayout eq "compact"} {
+        if {[winfo manager .body.progress] ne ""} {
+            pack configure .body.progress -padx 6 -pady {0 4}
+        }
+    } else {
+        if {[winfo manager .body.progress] ne ""} {
+            pack configure .body.progress -padx 38 -pady {0 6}
+        }
+    }
+    return $token
+}
+
+proc hideProgress {token} {
+    if {$token != $::progressHideToken} {return}
+    pack forget .body.progress
+}
+
+proc finishProgress {text} {
+    set token [showProgress 100 $text]
+    .body.progress.bar configure -style Drive.Done.Progress.Horizontal.TProgressbar
+    after 1600 [list hideProgress $token]
+}
+
+proc failProgress {text} {
+    set token [showProgress 100 $text]
+    .body.progress.bar configure -style Drive.Error.Progress.Horizontal.TProgressbar
+    after 2400 [list hideProgress $token]
+}
+
+proc abortProgress {text} {
+    set token [showProgress 0 $text]
+    .body.progress.bar configure -style Drive.Aborted.Progress.Horizontal.TProgressbar
+    after 1600 [list hideProgress $token]
+}
+
 
 frame .body.report -background "#ffffff"
 text .body.report.text -font ReportFont -background "#ffffff" \
@@ -300,6 +349,17 @@ text .body.report.text -font ReportFont -background "#ffffff" \
 ttk::scrollbar .body.report.scroll -orient vertical -command {.body.report.text yview}
 pack .body.report.scroll -side right -fill y
 pack .body.report.text -side left -fill both -expand 1
+
+ttk::style configure Drive.Progress.Horizontal.TProgressbar -thickness 12     -background "#3f8fd8" -troughcolor "#e6eef7" -bordercolor "#d3dfeb"     -lightcolor "#8bc3f5" -darkcolor "#2b6da9"
+ttk::style configure Drive.Done.Progress.Horizontal.TProgressbar -thickness 12     -background "#2f9e63" -troughcolor "#e6f4eb" -bordercolor "#c9e6d4"     -lightcolor "#7fd2a1" -darkcolor "#217449"
+ttk::style configure Drive.Error.Progress.Horizontal.TProgressbar -thickness 12     -background "#c74f4f" -troughcolor "#f8e8e8" -bordercolor "#e8caca"     -lightcolor "#e99090" -darkcolor "#943737"
+ttk::style configure Drive.Aborted.Progress.Horizontal.TProgressbar -thickness 12     -background "#7b8794" -troughcolor "#eef1f4" -bordercolor "#d8dee5"     -lightcolor "#b0bac5" -darkcolor "#59636e"
+frame .body.progress -background "#eef3f9"
+label .body.progress.label -textvariable progressStage -anchor w -width 1     -background "#eef3f9" -foreground "#284a68"
+ttk::progressbar .body.progress.bar -style Drive.Progress.Horizontal.TProgressbar     -orient horizontal -mode determinate -maximum 100 -variable progressValue
+grid columnconfigure .body.progress 0 -weight 1
+grid .body.progress.label -row 0 -column 0 -sticky ew -pady {0 4}
+grid .body.progress.bar -row 1 -column 0 -sticky ew
 
 set status "Готово к запуску"
 frame .body.footer -background "#eef3f9"
@@ -405,6 +465,9 @@ proc layoutWindow {width height} {
         pack .body.bar.export -side right
         pack configure .body.bar -padx 6 -pady 6
         pack configure .body.report -padx 6
+        if {[winfo manager .body.progress] ne ""} {
+            pack configure .body.progress -padx 6 -pady {0 4}
+        }
         pack configure .body.footer -padx 6 -pady 5
         .body.report.text configure -font CompactReportFont -padx 8 -pady 6
         .body.footer.status configure -font CompactFont
@@ -427,6 +490,9 @@ proc layoutWindow {width height} {
         pack .body.bar.more -side right -pady 4
         pack configure .body.bar -padx 38 -pady 0
         pack configure .body.report -padx 38
+        if {[winfo manager .body.progress] ne ""} {
+            pack configure .body.progress -padx 38 -pady {0 6}
+        }
         pack configure .body.footer -padx 24 -pady 8
         .body.report.text configure -font ReportFont -padx 14 -pady 12
         .body.footer.status configure -font TkDefaultFont
@@ -592,7 +658,21 @@ proc journalUsefulLines {output} {
     return $lines
 }
 
+proc hasPrivilegeIssue {output} {
+    set lower [string tolower $output]
+    foreach marker { "нет прав" "недостаточно прав" "permission denied" "operation not permitted" "not authorized" "authentication agent" "запрос прав администратора" } {
+        if {[string first $marker $lower] >= 0} {return 1}
+    }
+    return 0
+}
+
 proc journalSmartSummary {output} {
+    if {[string first "Не найден агент подтверждения polkit" $output] >= 0} {
+        return "SMART требует прав администратора, но агент подтверждения polkit не найден. Запустите агент или выполните команду через sudo."
+    }
+    if {[string first "Запрос прав администратора отклонён" $output] >= 0} {
+        return "Пользователь отменил запрос прав администратора. SMART не проверен."
+    }
     set messages {}
     foreach {all message} [regexp -all -inline { "string"[ \t]*:[ \t]*"([^"]*)"} $output] {
         if {$message eq ""} {continue}
@@ -1466,6 +1546,7 @@ proc startJob {command mode arguments} {
     if {[catch {open [list | {*}$wrapper [locateTool env] SYSTEMCARE_GUI_JOB=1 {*}$command 2>@1] r} channel]} {
         set status "Не удалось запустить операцию"
         renderJournalEntry $arguments $channel 1 1 $mode
+        abortProgress "Операция не запущена"
         return
     }
     set activeJob $channel
@@ -1473,6 +1554,7 @@ proc startJob {command mode arguments} {
     set activePartial {}
     set activeDependency {}
     set cancelled 0
+    showProgress 1 [expr {$mode eq "install" ? "Установка пакета" : "Запуск проверки"}]
     set status [expr {$mode eq "install" ? "Устанавливается пакет…" : "Выполняется проверка…"}]
     foreach control $controls {$control state disabled}
     if {$activeGroup ne ""} {setStopEnabled 1}
@@ -1513,12 +1595,24 @@ proc killRemaining {job group} {
     }
 }
 
+proc handleProgressLine {line} {
+    if {![regexp {^@systemcare:progress:([0-9]{1,3}):(.*)$} $line -> percent stage]} {
+        return 0
+    }
+    if {$percent > 100} {set percent 100}
+    showProgress $percent $stage
+    set ::status [format "%s · %d%%" $stage $percent]
+    return 1
+}
+
 proc readReport {channel mode arguments} {
     global status controls env activeJob activeGroup activePartial activeDependency cancelled
     global activeOutput activeCommand activeMode
     while {[gets $channel line] >= 0} {
         if {[regexp {^@systemcare:partial:([0-9]+-[0-9]+)$} $line -> id]} {
             set activePartial $id
+        } elseif {[handleProgressLine $line]} {
+            if {$cancelled} {set status "Остановка проверки…"}
         } elseif {[regexp {^@systemcare:dependency:([a-z0-9_]+)$} $line -> tool]} {
             set activeDependency $tool
         } else {
@@ -1556,6 +1650,7 @@ proc readReport {channel mode arguments} {
             if {$saved ne ""} {append output "$saved\n"}
         }
         renderJournalEntry $operationArguments $output $exitStatus 1 cancel
+        abortProgress "Проверка отменена"
     } elseif {$operationMode eq "install"} {
         renderJournalEntry $operationArguments $output $exitStatus $failed install
         if {$failed} {
@@ -1566,6 +1661,7 @@ proc readReport {channel mode arguments} {
             } else {
                 set status "Установка не завершилась. Подробности в журнале."
             }
+            abortProgress "Установка не завершена"
         } else {
             # После успешной установки повторяем исходную операцию.
             launch $operationArguments
@@ -1573,11 +1669,24 @@ proc readReport {channel mode arguments} {
     } else {
         renderJournalEntry $operationArguments $output $exitStatus $failed $operationMode
         if {$failed} {
-            set status "Проверка завершилась с замечаниями. Подробности в журнале."
+            if {[hasPrivilegeIssue $output]} {
+                set status "Нужны права администратора. Подробности в журнале."
+            } else {
+                set status "Проверка завершилась с замечаниями. Подробности в журнале."
+            }
             if {$dependency ne ""} {offerDependency $dependency $operationArguments}
         } else {
             set status "Готово"
             if {$dependency ne ""} {offerDependency $dependency $operationArguments}
+        }
+        if {$failed} {
+            if {[hasPrivilegeIssue $output]} {
+                failProgress "Требуются права администратора"
+            } else {
+                failProgress "Проверка завершена с замечаниями"
+            }
+        } else {
+            finishProgress "Проверка завершена"
         }
     }
 }

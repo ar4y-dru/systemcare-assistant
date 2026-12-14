@@ -1,4 +1,5 @@
 use super::{release_value, system_tool};
+use crate::progress;
 use std::collections::BTreeSet;
 use std::fs;
 use std::io;
@@ -77,6 +78,7 @@ fn arch_kernel_packages(pacman: &Path) -> BTreeSet<String> {
 }
 
 pub fn check() -> io::Result<()> {
+    progress::report(5, "Обновления ядра · подготовка");
     let running = fs::read_to_string("/proc/sys/kernel/osrelease")?;
     println!("Загруженное ядро: {}", running.trim());
 
@@ -127,9 +129,11 @@ pub fn check() -> io::Result<()> {
     } else {
         BTreeSet::new()
     };
+    progress::report(35, "Обновления ядра · чтение локальных индексов");
     let mut command = Command::new(executable);
     command.env("LC_ALL", "C").args(args);
     let output = command.output()?;
+    progress::report(82, "Обновления ядра · анализ пакетов");
     let diagnostics = String::from_utf8_lossy(&output.stderr);
     let listing = String::from_utf8_lossy(&output.stdout);
     let code = output.status.code();
@@ -183,5 +187,6 @@ pub fn check() -> io::Result<()> {
     }
     let distro = release_value("PRETTY_NAME").unwrap_or_else(|| "Linux".into());
     println!("Источник сведений об обновлениях: {tool}, локальные индексы {distro}.");
+    progress::report(96, "Обновления ядра проверены");
     Ok(())
 }

@@ -92,7 +92,7 @@ echo SYSTEMCARE_CLEANUP_CANCEL_PASS
 
 run_remove yes
 installed >after-remove
-grep -q "^$leaf[[:space:]]" before
+grep -q "^${leaf}[[:space:]]" before
 awk -v leaf="$leaf" '$1 != leaf' before >expected
 cmp expected after-remove
 for name in systemcare-test-base systemcare-test-keep; do

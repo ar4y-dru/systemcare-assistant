@@ -11,6 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const METADATA: &str = "@systemcare:report:";
 const STAGES: &str = "@systemcare:stages:";
+const PROGRESS: &str = "@systemcare:progress:";
 
 pub(crate) fn state_directory() -> io::Result<PathBuf> {
     let base = env::var_os("XDG_STATE_HOME")
@@ -48,20 +49,37 @@ pub fn record_full(scheduled: bool) -> io::Result<ExitCode> {
     let (input, output) = UnixStream::pair()?;
     let stdout: OwnedFd = output.try_clone()?.into();
     let stderr: OwnedFd = output.into();
-    let mut child = Command::new(env::current_exe()?)
+    let show_progress =
+        env::var_os("SYSTEMCARE_GUI_JOB").is_some() || env::var_os("SYSTEMCARE_PROGRESS").is_some();
+    let mut child_command = Command::new(env::current_exe()?);
+    child_command
         .arg("full")
         .env_remove("SYSTEMCARE_GUI_JOB")
         .env("SYSTEMCARE_RECORD_STAGES", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::from(stdout))
-        .stderr(Stdio::from(stderr))
-        .spawn()?;
+        .stderr(Stdio::from(stderr));
+    if show_progress {
+        child_command.env("SYSTEMCARE_PROGRESS", "1");
+    } else {
+        child_command.env_remove("SYSTEMCARE_PROGRESS");
+    }
+    let mut child = child_command.spawn()?;
+    // Command keeps configured stdio handles alive; release them so the child
+    // owns the only write end and the reader below can observe EOF.
+    drop(child_command);
     let mut console = io::stdout().lock();
     let mut reader = BufReader::new(input);
     let mut chunk = Vec::new();
     let mut write_error = None;
     let mut issues = Vec::new();
     while reader.read_until(b'\n', &mut chunk)? != 0 {
+        if chunk.starts_with(PROGRESS.as_bytes()) {
+            let _ = console.write_all(&chunk);
+            let _ = console.flush();
+            chunk.clear();
+            continue;
+        }
         if let Some(data) = chunk.strip_prefix(STAGES.as_bytes()) {
             if let Ok(stages) = serde_json::from_slice::<Vec<String>>(data) {
                 issues = stages;
@@ -346,9 +364,7 @@ pub fn notifications(args: &[&str]) -> io::Result<()> {
             {
                 Ok(_) => (),
                 Err(error)
-                    if error.kind() == io::ErrorKind::AlreadyExists && notifications_enabled()? =>
-                {
-                    ()
+                    if error.kind() == io::ErrorKind::AlreadyExists && notifications_enabled()? => {
                 }
                 Err(error) => return Err(error),
             }

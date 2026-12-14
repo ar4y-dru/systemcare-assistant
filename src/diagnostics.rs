@@ -1,4 +1,4 @@
-use super::{dependency, system_tool};
+use super::{dependency, privilege, progress, system_tool};
 use std::fs;
 use std::io;
 use std::process::{Command, ExitStatus};
@@ -127,6 +127,25 @@ fn check_pacman(stdout: &str, stderr: &str, status: ExitStatus) -> Check {
     Ok(outcome)
 }
 
+fn integrity_needs_elevation(stdout: &[u8], stderr: &[u8]) -> bool {
+    if privilege::permission_denied(stdout, stderr) {
+        return true;
+    }
+    let text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(stdout),
+        String::from_utf8_lossy(stderr)
+    )
+    .to_ascii_lowercase();
+    [
+        "failed to calculate sha256 checksum",
+        "sha256 checksum information not available",
+        "failed to calculate sha256",
+    ]
+    .iter()
+    .any(|needle| text.contains(needle))
+}
+
 fn dpkg_unverified(line: &str) -> bool {
     let mut fields = line.split_whitespace();
     let Some(result) = fields.next() else {
@@ -141,6 +160,7 @@ fn dpkg_unverified(line: &str) -> bool {
 }
 
 pub fn integrity(package: Option<&str>) -> Check {
+    progress::report(4, "Целостность пакетов · подготовка");
     let Some((name, flags)) = [
         ("dpkg", &["--verify-format=rpm", "--verify"][..]),
         ("rpm", &["-Va", "--noscripts"][..]),
@@ -207,7 +227,18 @@ pub fn integrity(package: Option<&str>) -> Check {
     }
 
     println!("Источник проверки: {name}. Используются сведения об установленных пакетах.");
-    let output = command.output()?;
+    let replay_program = command.get_program().to_owned();
+    let replay_args = command
+        .get_args()
+        .map(std::ffi::OsStr::to_owned)
+        .collect::<Vec<_>>();
+    progress::report(24, "Целостность пакетов · чтение базы и файлов");
+    let mut output = command.output()?;
+    if integrity_needs_elevation(&output.stdout, &output.stderr) && privilege::can_prompt() {
+        progress::report(48, "Целостность пакетов · запрос прав администратора");
+        output = privilege::run_privileged(std::path::Path::new(&replay_program), &replay_args)?;
+    }
+    progress::report(82, "Целостность пакетов · анализ результата");
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     if name == "pacman" {
@@ -311,12 +342,13 @@ fn mount_at<'a>(line: &'a str, path: &std::path::Path) -> Option<(&'a str, &'a s
 }
 
 pub fn filesystem_at(target: &std::path::Path, scrub: bool, install: bool) -> Check {
+    progress::report(3, "Файловая система · анализ точки монтирования");
     let path = target.canonicalize()?;
     let mount_info = fs::read_to_string("/proc/self/mountinfo")?;
     let Some((kind, options, super_options)) = mount_info
         .lines()
         .filter_map(|line| mount_at(line, &path))
-        .last()
+        .next_back()
     else {
         println!(
             "{} не является отдельной точкой монтирования.",
@@ -381,15 +413,23 @@ pub fn filesystem_at(target: &std::path::Path, scrub: bool, install: bool) -> Ch
         return Ok(Outcome::Unavailable);
     };
     println!("Запускается проверка без исправления ошибок.");
-    let output = Command::new(tool)
-        .env("LC_ALL", "C")
-        .args(args)
-        .arg(&path)
-        .output()?;
+    progress::report(42, &format!("Файловая система · проверка {kind}"));
+    let command_args = args
+        .iter()
+        .map(std::ffi::OsString::from)
+        .chain(std::iter::once(path.as_os_str().to_owned()))
+        .collect::<Vec<_>>();
+    let result =
+        privilege::run_with_permission_fallback(&tool, &command_args, "Проверка файловой системы")?;
+    let output = result.output;
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     print!("{stdout}");
     eprint!("{stderr}");
+    if result.elevated {
+        println!("Проверка файловой системы выполнена с правами администратора.");
+    }
+    progress::report(88, "Файловая система · анализ результата");
     if kind == "xfs" && stderr.contains("Kernel metadata scrubbing facility is not available") {
         println!("Загруженное ядро не поддерживает онлайн-проверку метаданных XFS.");
         return Ok(Outcome::Unavailable);
@@ -412,6 +452,7 @@ pub fn filesystem_at(target: &std::path::Path, scrub: bool, install: bool) -> Ch
 }
 
 pub fn ext_offline(target: &std::path::Path, install: bool) -> Check {
+    progress::report(3, "Файловая система · проверка блочного устройства");
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
     use std::path::Path;
     let device = target.canonicalize()?;
@@ -476,10 +517,20 @@ pub fn ext_offline(target: &std::path::Path, install: bool) -> Check {
         kind.trim(),
         device.display()
     );
-    let status = Command::new(tool)
-        .args(["-f", "-n"])
-        .arg(&device)
-        .status()?;
+    progress::report(45, "Файловая система · запуск e2fsck");
+    let args = [
+        std::ffi::OsString::from("-f"),
+        std::ffi::OsString::from("-n"),
+        device.as_os_str().to_owned(),
+    ];
+    let result = privilege::run_with_permission_fallback(&tool, &args, "Офлайн-проверка ext")?;
+    print!("{}", String::from_utf8_lossy(&result.output.stdout));
+    eprint!("{}", String::from_utf8_lossy(&result.output.stderr));
+    if result.elevated {
+        println!("e2fsck выполнен с правами администратора.");
+    }
+    progress::report(90, "Файловая система · анализ e2fsck");
+    let status = result.output.status;
     match status.code() {
         Some(0) => Ok(Outcome::Complete),
         Some(4) => {
@@ -523,6 +574,7 @@ fn memory_headroom() -> Option<u64> {
 }
 
 pub fn memory(install: bool) -> Check {
+    progress::report(5, "Оперативная память · подготовка теста");
     const MIB: u64 = 1024 * 1024;
     let mut available = fs::read_to_string("/proc/meminfo")?
         .lines()
@@ -560,9 +612,11 @@ pub fn memory(install: bool) -> Check {
         return Ok(Outcome::Unavailable);
     };
     println!("Проверка выделяемой памяти: {size} МиБ, один проход.");
+    progress::report(35, &format!("Оперативная память · {size} МиБ"));
     let output = Command::new(tool)
         .args([format!("{size}M"), "1".into()])
         .output()?;
+    progress::report(92, "Оперативная память · анализ результата");
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     for line in stdout.split(['\r', '\n']).filter(|line| {
@@ -592,11 +646,13 @@ pub fn memory(install: bool) -> Check {
 }
 
 pub fn full() -> Check {
+    progress::report(1, "Полная диагностика · подготовка");
     println!(
         "Система: {}",
         super::release_value("PRETTY_NAME").unwrap_or_else(|| "Linux".into())
     );
-    let checks: [(&str, fn() -> Check); 7] = [
+    type CheckEntry = (&'static str, fn() -> Check);
+    let checks: [CheckEntry; 7] = [
         ("Целостность пакетов", || integrity(None)),
         ("Файловая система", || {
             filesystem_at(std::path::Path::new("/"), false, false)
@@ -624,9 +680,14 @@ pub fn full() -> Check {
     let mut findings = false;
     let mut incomplete = false;
     let mut summary = Vec::new();
-    for (label, check) in checks {
+    let total = checks.len();
+    for (index, (label, check)) in checks.into_iter().enumerate() {
+        let start = (5 + index * 90 / total) as u8;
+        let end = (5 + (index + 1) * 90 / total) as u8;
+        progress::report(start, &format!("Полная диагностика · {label}"));
         println!("\n=== {label} ===");
-        let result = match check() {
+        let check_result = progress::with_span(start, end, check);
+        let result = match check_result {
             Ok(Outcome::Complete) => "выполнено",
             Ok(Outcome::Findings) => {
                 findings = true;
@@ -643,7 +704,9 @@ pub fn full() -> Check {
             }
         };
         summary.push((label, result));
+        progress::report(end, &format!("{label} · этап обработан"));
     }
+    progress::report(96, "Полная диагностика · итоги");
     println!("\n=== Итоги ===");
     for (label, result) in &summary {
         println!("{label}: {result}");
@@ -658,6 +721,7 @@ pub fn full() -> Check {
             .collect::<Vec<_>>();
         println!("@systemcare:stages:{}", serde_json::json!(issues));
     }
+    progress::report(100, "Полная диагностика завершена");
     Ok(if findings {
         Outcome::Findings
     } else if incomplete {
@@ -684,6 +748,22 @@ mod pacman_integrity_tests {
 
     fn exited(code: i32) -> ExitStatus {
         ExitStatus::from_raw(code << 8)
+    }
+
+    #[test]
+    fn protected_or_unreadable_integrity_data_requests_elevation() {
+        assert!(integrity_needs_elevation(
+            b"",
+            b"error: failed to calculate SHA256 checksum for /etc/shadow"
+        ));
+        assert!(integrity_needs_elevation(
+            b"",
+            b"warning: /dev/nvme0: Permission denied"
+        ));
+        assert!(!integrity_needs_elevation(
+            b"package: 1 altered file (SHA256 checksum mismatch)\n",
+            b""
+        ));
     }
 
     #[test]

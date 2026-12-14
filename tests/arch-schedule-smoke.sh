@@ -25,7 +25,7 @@ added=1
 systemctl --user is-active "systemcare-$id.timer"
 "$binary" schedule --systemd list | grep "$id"
 printf 'SYSTEMD_TIMER_WAIT %s\n' "$time"
-for attempt in $(seq 1 160); do
+for _ in $(seq 1 160); do
     count=$("$binary" reports --ids | wc -l)
     if test "$count" -gt 0 && test "$(systemctl --user show -p ActiveState --value "systemcare-$id.service")" = inactive; then break; fi
     sleep 1

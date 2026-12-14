@@ -96,6 +96,7 @@ proc exercise {directory locale mode} {
     require [expr {[send $app {.body.title cget -text}] eq "Диагностика системы"}] "Cyrillic title"
     require [expr {[send $app {.body.bar.actions cget -text}] eq "Проверки"}] "Cyrillic menu label"
     require [expr {[send $app {.body.bar.export cget -text}] eq "Экспорт…"}] "Cyrillic export label"
+    require [send $app {expr {[winfo manager .body.progress] eq ""}}] "Progress bar managed while idle"
 
     if {$mode eq "resize"} {
         resize $app 227 303 compact
@@ -112,6 +113,20 @@ proc exercise {directory locale mode} {
     }] "Advanced checks rows are detached from their flat list"
     send $app {destroy .checks}
     send $app {set ::status "Проверка завершилась с замечаниями. Подробности в журнале."}
+    send $app {
+        handleProgressLine "@systemcare:progress:37:SMART /dev/nvme0"
+        update idletasks
+    }
+    visible $app {.body.progress .body.progress.label .body.progress.bar}
+    require [send $app {
+        expr {$::progressValue == 37 &&
+              [string first {SMART /dev/nvme0} $::progressStage] >= 0 &&
+              [string first {@systemcare:progress:} [.body.report.text get 1.0 end]] < 0}
+    }] "Progress marker was not rendered as a progress bar"
+    send $app {failProgress "Требуются права администратора"; update idletasks}
+    require [expr {[send $app {.body.progress.bar cget -style}] eq "Drive.Error.Progress.Horizontal.TProgressbar"}] "Failed check is not visually distinct"
+    require [expr {[send $app {set ::progressValue}] == 100}] "Failed check must show completed percentage"
+    send $app {hideProgress $::progressHideToken}
     compact $app
     puts "TK_COMPACT_PASS locale=$locale geometry=[send $app {wm geometry .}] screen=[send $app {list [winfo screenwidth .] [winfo screenheight .]}]"
     capture $app $directory compact.png
@@ -135,6 +150,7 @@ proc exercise {directory locale mode} {
     }
     eventually {send $app {expr {$::activeJob eq "" && [string first {systemcare --help} [.body.report.text get 1.0 end]] >= 0}}} "command from menu"
     require [send $app {expr {[string first {сведения о батарее} [.body.report.text get 1.0 end]] >= 0}}] "CLI output missing or misdecoded"
+    require [send $app {expr {[hasPrivilegeIssue {Permission denied}] && [hasPrivilegeIssue {No authentication agent found}] && ![hasPrivilegeIssue {clean output}]}}] "Privilege failures are not recognized for user-facing status"
     set firstEntry [send $app {dict get [lindex $::journalEntries end] id}]
     set firstSequence [string range $firstEntry 5 end]
     require [send $app [format {expr {[.body.report.text tag cget tech%s -elide] == 1}} $firstSequence]] "Technical details are expanded by default"

@@ -8,7 +8,7 @@ export DISPLAY=:99 XAUTHORITY="$XDG_RUNTIME_DIR/Xauthority"
 touch "$XAUTHORITY"
 xauth add "$DISPLAY" MIT-MAGIC-COOKIE-1 "$(mcookie)"
 Xvfb "$DISPLAY" -screen 0 1440x900x24 -dpi "${DPI:-96}" -nolisten tcp -auth "$XAUTHORITY" &
-for attempt in $(seq 1 10); do
+for _ in $(seq 1 10); do
   if xdpyinfo >/dev/null 2>&1; then break; fi
   sleep 1
 done
@@ -38,7 +38,7 @@ case "$1" in
 esac
 
 ready=false
-for attempt in $(seq 1 30); do
+for _ in $(seq 1 30); do
   if pgrep -x "$manager" >/dev/null && pgrep -x "$shell" >/dev/null &&
     xprop -root _NET_SUPPORTING_WM_CHECK | grep -q 'window id'; then
     ready=true
