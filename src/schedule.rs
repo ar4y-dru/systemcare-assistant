@@ -209,6 +209,33 @@ fn systemd_action(job: &Job) -> String {
     }
 }
 
+fn systemd_service_text(state: &str, executable: &str, action: &str) -> String {
+    format!(
+        "{MARKER}[Unit]\nDescription=SystemCareAssistant diagnostics\n[Service]\nType=oneshot\nTimeoutStartSec=2h\n{state}ExecStart=:{} {action}\nSuccessExitStatus=1 3\n",
+        unit_quote(executable)
+    )
+}
+
+fn systemd_service_with_timeout(text: &str) -> String {
+    if text
+        .lines()
+        .any(|line| line.trim_start().starts_with("TimeoutStartSec="))
+    {
+        return text.to_string();
+    }
+    for anchor in ["Type=oneshot\n", "[Service]\n"] {
+        if let Some(position) = text.find(anchor) {
+            let insert_at = position + anchor.len();
+            let mut revised = String::with_capacity(text.len() + "TimeoutStartSec=2h\n".len());
+            revised.push_str(&text[..insert_at]);
+            revised.push_str("TimeoutStartSec=2h\n");
+            revised.push_str(&text[insert_at..]);
+            return revised;
+        }
+    }
+    text.to_string()
+}
+
 fn systemd_add(job: &Job, executable: &str) -> io::Result<()> {
     if !systemd_ready() {
         return Err(io::Error::other(
@@ -230,10 +257,7 @@ fn systemd_add(job: &Job, executable: &str) -> io::Result<()> {
         })
         .unwrap_or_default();
     let action = systemd_action(job);
-    let service_text = format!(
-        "{MARKER}[Unit]\nDescription=SystemCareAssistant diagnostics\n[Service]\nType=oneshot\n{state}ExecStart=:{} {action}\nSuccessExitStatus=1 3\n",
-        unit_quote(executable)
-    );
+    let service_text = systemd_service_text(&state, executable, &action);
     let timer_text = format!(
         "{MARKER}[Unit]\nDescription=SystemCareAssistant schedule\n[Timer]\nOnCalendar={}\nPersistent=false\nAccuracySec=1s\n[Install]\nWantedBy=timers.target\n",
         job.calendar
@@ -478,14 +502,15 @@ fn upgrade(backend: Backend) -> io::Result<usize> {
                     continue;
                 }
                 let old = fs::read_to_string(&path)?;
-                let Some(exec) = old
+                let mut revised = systemd_service_with_timeout(&old);
+                if let Some(exec) = revised
                     .lines()
                     .find(|line| line.starts_with("ExecStart=:") && line.ends_with(" full --save"))
-                else {
-                    continue;
-                };
-                let revised =
-                    old.replacen(&format!("{exec}\n"), &format!("{exec} --scheduled\n"), 1);
+                    .map(str::to_string)
+                {
+                    revised =
+                        revised.replacen(&format!("{exec}\n"), &format!("{exec} --scheduled\n"), 1);
+                }
                 if old == revised {
                     continue;
                 }
@@ -614,6 +639,22 @@ mod tests {
     fn ordinary_systemd_job_runs_full_report() {
         let job = parse_job(&["monthly", "31", "06:17"]).unwrap();
         assert_eq!(systemd_action(&job), "full --save --scheduled");
+    }
+
+    #[test]
+    fn systemd_service_allows_long_diagnostics() {
+        let text = systemd_service_text("", "/usr/bin/systemcare", "full --save --scheduled");
+        assert!(text.contains("TimeoutStartSec=2h"));
+    }
+
+    #[test]
+    fn upgrades_existing_service_timeout_once() {
+        let old = format!(
+            "{MARKER}[Unit]\nDescription=SystemCareAssistant diagnostics\n[Service]\nType=oneshot\nExecStart=:/usr/bin/systemcare full --save\nSuccessExitStatus=1 3\n"
+        );
+        let revised = systemd_service_with_timeout(&old);
+        assert!(revised.contains("Type=oneshot\nTimeoutStartSec=2h\nExecStart="));
+        assert_eq!(systemd_service_with_timeout(&revised), revised);
     }
 
     #[test]
