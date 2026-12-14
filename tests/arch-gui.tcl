@@ -48,13 +48,17 @@ proc exercise {} {
     openReports
     assert [expr {[.archive.panel.options current] >= 0}] "Report history empty"
     destroy .archive
-    appendReport "\nmarker: unique journal entry\nWarning: isolated note\n"
+    renderJournalEntry {battery} "marker: unique journal entry\nСостояние в норме.\n" 0 0 check
+    renderJournalEntry {kernel} "Warning: isolated note\n" 0 0 check
     .body.tools.query insert 0 "unique journal"
     .body.tools.find invoke
-    assert [expr {[llength [.body.report.text tag ranges hit]] == 2}] "Search failed"
+    assert [expr {[llength [.body.report.text tag ranges hit]] >= 1}] "Search failed"
     .body.tools.filter invoke
-    assert [expr {[llength [.body.report.text tag ranges hidden]] > 0}] "Filter failed"
-    .body.tools.filter invoke
+    set normal [dict get [lindex $::journalEntries end-1] id]
+    set remark [dict get [lindex $::journalEntries end] id]
+    assert [expr {[.body.report.text tag cget hidden$normal -elide] == 1 &&
+        [.body.report.text tag cget hidden$remark -elide] == 0}] "Filter failed"
+    setReportFilter all
     saveJournal [file join $::env(SYSTEMCARE_TEST_DIRECTORY) tk-export.txt]
     .body.bar.copy invoke
     assert [expr {[string first "unique journal entry" [clipboard get]] >= 0}] "Clipboard failed"

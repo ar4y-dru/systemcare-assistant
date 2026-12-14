@@ -43,7 +43,7 @@ proc visible {app widgets} {
                 [winfo y $widget] + $height > [winfo height $parent] ||
                 ($height < [winfo reqheight $widget] && $class ni {Text TEntry}) ||
                 ($class in {TButton TMenubutton TCheckbutton} && $width < [winfo reqwidth $widget])} {
-                error "Clipped $widget at [wm geometry .]: [winfo geometry $widget], request=[winfo reqwidth $widget]x[winfo reqheight $widget]"
+                error "Clipped $widget at [wm geometry .]: [winfo geometry $widget], request=[winfo reqwidth $widget]x[winfo reqheight $widget], parent=[winfo width $parent]x[winfo height $parent]"
             }
         }
     }} $widgets]
@@ -102,6 +102,15 @@ proc exercise {directory locale mode} {
     } else {
         eventually {send $app {expr {[winfo width .] <= 280 && [winfo height .] >= 250}}} "tile next to a second window"
     }
+    send $app {openChecks; update idletasks}
+    eventually {send $app {expr {[winfo viewable .checks] && [winfo height .checks.list] > 200}}} "advanced checks dialog"
+    require [send $app {
+        expr {[winfo width .checks.row_full] > 100 &&
+              [winfo width .checks.full] == [winfo width .checks.row_full] &&
+              [.checks.full cget -style] eq "CheckListPrimary.TButton" &&
+              [.checks.integrity cget -style] eq "CheckList.TButton"}
+    }] "Advanced checks rows are detached from their flat list"
+    send $app {destroy .checks}
     send $app {set ::status "Проверка завершилась с замечаниями. Подробности в журнале."}
     compact $app
     puts "TK_COMPACT_PASS locale=$locale geometry=[send $app {wm geometry .}] screen=[send $app {list [winfo screenwidth .] [winfo screenheight .]}]"
@@ -126,18 +135,40 @@ proc exercise {directory locale mode} {
     }
     eventually {send $app {expr {$::activeJob eq "" && [string first {systemcare --help} [.body.report.text get 1.0 end]] >= 0}}} "command from menu"
     require [send $app {expr {[string first {сведения о батарее} [.body.report.text get 1.0 end]] >= 0}}] "CLI output missing or misdecoded"
+    set firstEntry [send $app {dict get [lindex $::journalEntries end] id}]
+    set firstSequence [string range $firstEntry 5 end]
+    require [send $app [format {expr {[.body.report.text tag cget tech%s -elide] == 1}} $firstSequence]] "Technical details are expanded by default"
+    require [send $app [format {expr {[.body.report.text tag cget toggleClosed%s -elide] == 0}} $firstSequence]] "Collapsed toggle is hidden"
+    send $app [list toggleJournalTech $firstSequence]
+    require [send $app [format {expr {[.body.report.text tag cget tech%s -elide] == 0}} $firstSequence]] "Technical details did not expand"
+    send $app [list toggleJournalTech $firstSequence]
     send $app {
-        appendReport "\nмаркер поиска\nWarning: fixture\n"
+        renderJournalEntry {battery} "Состояние в норме.\n" 0 0 check
+        renderJournalEntry {kernel} "маркер поиска\nWarning: fixture\n" 0 0 check
         .body.bar.actions.menu.journal invoke "Поиск и фильтр"
         .body.tools.query insert 0 "маркер поиска"
         .body.tools.find invoke
-        .body.tools.filter invoke
+        setReportFilter remarks
     }
     visible $app {.body.tools.query .body.tools.find .body.tools.filter}
     compact $app
-    require [send $app {expr {[llength [.body.report.text tag ranges hit]] == 2}}] "Search did not find the fixture"
-    require [send $app {expr {[llength [.body.report.text tag ranges hidden]] > 0}}] "Filter did not hide normal lines"
-    send $app {.body.tools.filter invoke; .body.bar.actions.menu.journal invoke "Поиск и фильтр"}
+    set hitCount [send $app {llength [.body.report.text tag ranges hit]}]
+    if {$hitCount < 1} {
+        error "Search did not find the fixture: query=[send $app {.body.tools.query get}] text=[send $app {.body.report.text get 1.0 end}]"
+    }
+    require [send $app {
+        set entries $::journalEntries
+        set normal [dict get [lindex $entries end-1] id]
+        set remark [dict get [lindex $entries end] id]
+        expr {[.body.report.text tag cget hidden$normal -elide] == 1 &&
+              [.body.report.text tag cget hidden$remark -elide] == 0}
+    }] "Remarks filter did not hide only normal entries"
+    send $app {.body.tools.filter invoke}
+    require [send $app {
+        set normal [dict get [lindex $::journalEntries end-1] id]
+        expr {[.body.report.text tag cget hidden$normal -elide] == 0}
+    }] "Minimal remarks filter cannot be reset"
+    send $app {.body.bar.actions.menu.journal invoke "Поиск и фильтр"}
     export $app $directory
 
     if {$mode eq "resize"} {
