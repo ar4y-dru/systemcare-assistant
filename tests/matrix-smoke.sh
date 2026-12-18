@@ -35,5 +35,13 @@ grep -q '"last_diagnostics":' /tmp/support.json
 if grep -q '"boot_errors":' /tmp/support.json; then exit 1; fi
 /systemcare support --json --boot-errors >/tmp/support-errors.json
 grep -q '"boot_errors":' /tmp/support-errors.json
+/systemcare support export --output /tmp/systemcare-support-export.json --failed-services --boot-errors >/tmp/support-export.txt
+grep -Fq '"kind": "systemcare.support_bundle"' /tmp/systemcare-support-export.json
+grep -Fq '"last_diagnostics":' /tmp/systemcare-support-export.json
+grep -Fq '"replacements":' /tmp/systemcare-support-export.json
+if /systemcare support export --output /tmp/systemcare-support-export.json >/dev/null 2>&1; then exit 1; fi
+/systemcare support export --output /tmp/systemcare-support-export.json --force >/tmp/support-export-force.txt
+/systemcare support export --output - >/tmp/systemcare-support-stdout.json
+grep -Fq '"kind": "systemcare.support_bundle"' /tmp/systemcare-support-stdout.json
 if /systemcare cleanup --preview --json --invalid >/dev/null 2>&1; then exit 1; fi
 printf 'CLI_MATRIX_PASS\n'
