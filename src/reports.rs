@@ -1,4 +1,6 @@
+use crate::config::{self, ReportsConfig};
 use crate::result::{DiagnosticReport, Severity, Status, STREAM_MARKER};
+use serde::Serialize;
 use serde_json::{json, Value};
 use std::env;
 use std::fs::{self, DirBuilder, OpenOptions};
@@ -14,6 +16,62 @@ const METADATA: &str = "@systemcare:report:";
 const STAGES: &str = "@systemcare:stages:";
 const PROGRESS: &str = "@systemcare:progress:";
 const METADATA_TAIL_LIMIT: u64 = 256 * 1024;
+
+#[derive(Debug, Serialize)]
+struct RetentionResult {
+    scanned: usize,
+    kept: usize,
+    removed: Vec<String>,
+}
+
+fn report_timestamp(id: &str) -> Option<u64> {
+    id.split_once('-')?.0.parse().ok()
+}
+
+fn prune_reports(
+    dir: &Path,
+    now_unix_ms: u64,
+    settings: &ReportsConfig,
+    dry_run: bool,
+) -> io::Result<RetentionResult> {
+    let reports = ids(dir)?;
+    let scanned = reports.len();
+    let max_age_ms = u64::from(settings.retention_days) * 24 * 60 * 60 * 1_000;
+    let mut kept = 0;
+    let mut removed = Vec::new();
+    for (position, id) in reports.into_iter().enumerate() {
+        let within_count = settings.max_reports == 0 || position < settings.max_reports;
+        let within_age = settings.retention_days == 0
+            || report_timestamp(&id)
+                .is_none_or(|started| now_unix_ms.saturating_sub(started) <= max_age_ms);
+        if within_count && within_age {
+            kept += 1;
+            continue;
+        }
+        if !dry_run {
+            fs::remove_file(dir.join(format!("{id}.txt")))?;
+        }
+        removed.push(id);
+    }
+    Ok(RetentionResult {
+        scanned,
+        kept,
+        removed,
+    })
+}
+
+fn prune_after_save(dir: &Path) -> io::Result<()> {
+    let settings = config::load()?.reports;
+    if !settings.auto_prune {
+        return Ok(());
+    }
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|value| value.as_millis() as u64)
+        .unwrap_or(0);
+    prune_reports(dir, now, &settings, false)?;
+    Ok(())
+}
 
 pub(crate) fn state_directory() -> io::Result<PathBuf> {
     let base = env::var_os("XDG_STATE_HOME")
@@ -178,6 +236,9 @@ pub fn record_full(scheduled: bool) -> io::Result<ExitCode> {
             let _ = notify(&format!("{}\nОтчёт {}", new.join("\n"), id));
         }
     }
+    if let Err(error) = prune_after_save(&dir) {
+        eprintln!("Не удалось применить политику хранения отчётов: {error}");
+    }
     Ok(ExitCode::from(
         status
             .code()
@@ -315,6 +376,57 @@ pub(crate) fn last_status() -> io::Result<Value> {
         "status": data["status"], "issues": data["issues"],
         "started_unix_ms": id.split_once('-').and_then(|(time, _)| time.parse::<u64>().ok())
     }))
+}
+
+const PRUNE_USAGE: &str = "systemcare reports --prune [--dry-run] [--json]";
+
+pub fn prune(args: &[&str]) -> io::Result<()> {
+    let mut dry_run = false;
+    let mut json_format = false;
+    for arg in args {
+        match *arg {
+            "--dry-run" => dry_run = true,
+            "--json" => json_format = true,
+            "--help" | "-h" => {
+                println!("{PRUNE_USAGE}");
+                return Ok(());
+            }
+            _ => return Err(io::Error::other(PRUNE_USAGE)),
+        }
+    }
+    let settings = config::load()?.reports;
+    let dir = directory()?;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|value| value.as_millis() as u64)
+        .unwrap_or(0);
+    let result = prune_reports(&dir, now, &settings, dry_run)?;
+    if json_format {
+        return crate::write_json(&json!({
+            "schema_version": 1,
+            "dry_run": dry_run,
+            "scanned": result.scanned,
+            "kept": result.kept,
+            "removed": result.removed,
+        }));
+    }
+    if dry_run {
+        println!(
+            "Будет удалено отчётов: {}; останется: {}.",
+            result.removed.len(),
+            result.kept
+        );
+    } else {
+        println!(
+            "Удалено отчётов: {}; осталось: {}.",
+            result.removed.len(),
+            result.kept
+        );
+    }
+    for id in result.removed {
+        println!("{id}");
+    }
+    Ok(())
 }
 
 pub(crate) fn status_label(status: &str) -> &str {
@@ -526,6 +638,62 @@ mod tests {
         assert_eq!(loaded["diagnostic_report"]["schema_version"], 1);
         assert_eq!(loaded["diagnostic_report"]["profile"], "full");
         assert_eq!(loaded["diagnostic_report"]["status"], "complete");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn retention_applies_age_and_count_limits_without_touching_dry_run() {
+        let (root, reports) = fixture("retention");
+        let now = 1_700_000_000_000u64;
+        let day = 24 * 60 * 60 * 1_000u64;
+        let ids = [
+            format!("{}-1", now - day),
+            format!("{}-2", now - 2 * day),
+            format!("{}-3", now - 3 * day),
+            format!("{}-4", now - 31 * day),
+            format!("{}-5", now - 40 * day),
+        ];
+        for id in &ids {
+            fs::write(reports.join(format!("{id}.txt")), "fixture").unwrap();
+        }
+        let settings = ReportsConfig {
+            retention_days: 30,
+            max_reports: 2,
+            auto_prune: false,
+        };
+
+        let preview = prune_reports(&reports, now, &settings, true).unwrap();
+        assert_eq!(preview.scanned, 5);
+        assert_eq!(preview.kept, 2);
+        assert_eq!(preview.removed, ids[2..].to_vec());
+        assert!(ids
+            .iter()
+            .all(|id| reports.join(format!("{id}.txt")).exists()));
+
+        let applied = prune_reports(&reports, now, &settings, false).unwrap();
+        assert_eq!(applied.removed, preview.removed);
+        assert!(reports.join(format!("{}.txt", ids[0])).exists());
+        assert!(reports.join(format!("{}.txt", ids[1])).exists());
+        assert!(ids[2..]
+            .iter()
+            .all(|id| !reports.join(format!("{id}.txt")).exists()));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn zero_limits_disable_retention() {
+        let (root, reports) = fixture("retention-disabled");
+        let id = "1-1";
+        fs::write(reports.join(format!("{id}.txt")), "fixture").unwrap();
+        let settings = ReportsConfig {
+            retention_days: 0,
+            max_reports: 0,
+            auto_prune: false,
+        };
+        let result = prune_reports(&reports, u64::MAX, &settings, false).unwrap();
+        assert_eq!(result.kept, 1);
+        assert!(result.removed.is_empty());
+        assert!(reports.join(format!("{id}.txt")).exists());
         fs::remove_dir_all(root).unwrap();
     }
 

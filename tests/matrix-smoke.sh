@@ -1,7 +1,8 @@
 #!/bin/sh
 set -eu
-export XDG_STATE_HOME
+export XDG_STATE_HOME XDG_CONFIG_HOME
 XDG_STATE_HOME=$(mktemp -d)
+XDG_CONFIG_HOME=$(mktemp -d)
 /systemcare --help >/tmp/systemcare-help
 grep -q 'cleanup --preview' /tmp/systemcare-help
 /systemcare reports --history --json >/tmp/systemcare-history.json
@@ -10,6 +11,14 @@ grep -Fq '"reports": []' /tmp/systemcare-history.json
 grep -xq on /tmp/notify-mode
 /systemcare reports --notifications off >/tmp/notify-mode
 grep -xq off /tmp/notify-mode
+/systemcare config show --json >/tmp/systemcare-config.json
+grep -Fq '"retention_days": 90' /tmp/systemcare-config.json
+grep -Fq '"max_reports": 200' /tmp/systemcare-config.json
+/systemcare config set reports.retention_days 30 >/tmp/systemcare-config-set.txt
+grep -Fq 'reports.retention_days = 30' /tmp/systemcare-config-set.txt
+if /systemcare config set reports.retention_days invalid >/dev/null 2>&1; then exit 1; fi
+/systemcare reports --prune --dry-run --json >/tmp/systemcare-prune.json
+grep -Fq '"dry_run": true' /tmp/systemcare-prune.json
 diagnose_code=0
 /systemcare diagnose quick --json >/tmp/systemcare-diagnose.json || diagnose_code=$?
 case "$diagnose_code" in 0|1|3) ;; *) cat /tmp/systemcare-diagnose.json; exit 1 ;; esac

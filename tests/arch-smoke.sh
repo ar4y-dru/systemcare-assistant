@@ -40,6 +40,9 @@ check integrity 0,1,3 integrity bash
 check kernel 0,1 kernel
 check candidates 0 cleanup --candidates
 check full 0,1,3 full --save
+check config 0 config show --json
+check config-set 0 config set reports.max_reports 25
+check prune 0 reports --prune --dry-run --json
 check history 0 reports --history --json
 check ids 0 reports --ids
 report_id=$(head -n 1 "$output/ids.txt")
@@ -59,6 +62,11 @@ import sys
 
 out = pathlib.Path(sys.argv[1])
 load = lambda name: json.loads((out / (name + ".txt")).read_text())
+config = load("config")
+assert config["schema_version"] == 1
+assert config["reports"]["retention_days"] == 90
+assert config["reports"]["max_reports"] == 200
+assert load("prune")["dry_run"] is True
 assert "devices" in load("health")
 assert "failed_services" in load("boot")
 diagnose = load("diagnose")
