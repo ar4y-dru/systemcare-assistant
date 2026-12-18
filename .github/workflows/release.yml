@@ -16,7 +16,47 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  quality:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Check Rust formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Rust tests
+        run: cargo test --locked
+
+      - name: Run Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Install ShellCheck
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends shellcheck
+
+      - name: ShellCheck shell scripts
+        run: |
+          find packaging tests -type f -name '*.sh' -print0 |
+            xargs -0 shellcheck
+
+      - name: Validate Python scripts
+        run: python3 -m py_compile scripts/*.py
+
+      - name: Validate release metadata
+        run: python3 scripts/check-packaging.py
+
+      - name: Validate diagnostic JSON Schema
+        run: python3 -m json.tool schemas/diagnostic-report-v1.schema.json >/dev/null
+
   build:
+    needs: quality
     runs-on: ubuntu-24.04
     outputs:
       version: ${{ steps.version.outputs.value }}
@@ -58,6 +98,28 @@ jobs:
             --target binary \
             --output type=local,dest=target/staging \
             .
+
+      - name: Run six-distro CLI smoke matrix
+        run: |
+          set -euo pipefail
+          binary="$PWD/target/staging/systemcare"
+          chmod +x "$binary"
+          images=(
+            debian:bookworm-slim
+            ubuntu:24.04
+            fedora:43
+            opensuse/leap:15.6
+            archlinux:base
+            alpine:3.23
+          )
+          for image in "${images[@]}"; do
+            echo "::group::Testing $image"
+            docker run --rm --network none --user 65534:65534 \
+              --mount "type=bind,source=$binary,target=/systemcare,readonly" \
+              --mount "type=bind,source=$PWD/tests/matrix-smoke.sh,target=/matrix-smoke.sh,readonly" \
+              --entrypoint /bin/sh "$image" /matrix-smoke.sh
+            echo "::endgroup::"
+          done
 
       - name: Build Wayland-enabled installers
         run: |

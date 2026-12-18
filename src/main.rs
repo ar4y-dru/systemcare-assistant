@@ -4,8 +4,10 @@ mod dashboard;
 mod diagnostics;
 mod kernel;
 mod privilege;
+mod profiles;
 mod progress;
 mod reports;
+mod result;
 mod schedule;
 mod smart;
 #[cfg(feature = "wayland")]
@@ -18,7 +20,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
-fn write_json(value: &serde_json::Value) -> io::Result<()> {
+fn write_json<T: serde::Serialize + ?Sized>(value: &T) -> io::Result<()> {
     let mut output = io::stdout().lock();
     serde_json::to_writer_pretty(&mut output, value)?;
     writeln!(output)
@@ -31,6 +33,7 @@ const HELP: &str = "SystemCareAssistant
   reports [ID]     список и просмотр отчётов
   reports --history [--json]
   reports --notifications [on|off|status]
+  diagnose [PROFILE] [--json] [--include-output]  структурированная диагностика
   schedule         управление фоновыми проверками
   integrity [PACKAGE]  проверка файлов пакетов
   filesystem [--mount PATH] [--scrub [--install]]  проверка файловой системы
@@ -379,6 +382,7 @@ fn main() -> ExitCode {
                 }
             }
         }
+        ["diagnose", rest @ ..] => return profiles::run(rest),
         ["schedule", "--run-if-due", id] => match schedule::run_if_due(id) {
             Ok(Some(code)) => return code,
             Ok(None) => Ok(()),

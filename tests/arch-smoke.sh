@@ -29,6 +29,9 @@ check help 0 --help
 check battery 0 battery
 check quick 0,3 check
 check health 0 health --json
+check diagnose 0,1,3 diagnose quick --json
+check diagnose-output 0,1,3 diagnose quick --json --include-output
+check diagnose-human 0,1,3 diagnose quick
 check boot 0 boot --json
 check support 0 support --json
 check support-errors 0 support --json --failed-services --boot-errors
@@ -58,12 +61,28 @@ out = pathlib.Path(sys.argv[1])
 load = lambda name: json.loads((out / (name + ".txt")).read_text())
 assert "devices" in load("health")
 assert "failed_services" in load("boot")
+diagnose = load("diagnose")
+assert diagnose["schema_version"] == 1
+assert diagnose["kind"] == "systemcare.diagnostic_report"
+assert diagnose["profile"] == "quick"
+assert [check["id"] for check in diagnose["checks"]] == ["battery", "events"]
+assert all("evidence" not in check for check in diagnose["checks"])
+diagnose_output = load("diagnose-output")
+assert all("stdout" in check["evidence"] for check in diagnose_output["checks"])
+assert "Итог диагностики:" in (out / "diagnose-human.txt").read_text()
 support = load("support")
 assert "last_diagnostics" in support
 assert "boot_errors" not in support
 assert "boot_errors" in load("support-errors")
 history = load("history")["reports"]
 assert len(history) == 1, history
+saved = history[0]["diagnostic_report"]
+assert saved["schema_version"] == 1
+assert saved["kind"] == "systemcare.diagnostic_report"
+assert saved["profile"] == "full"
+assert [check["id"] for check in saved["checks"]] == [
+    "integrity", "filesystem", "memory", "battery", "events", "kernel", "smart"
+]
 assert "@systemcare:" not in (out / "saved-report.txt").read_text()
 assert "=== Итоги ===" in (out / "saved-report.txt").read_text()
 PY

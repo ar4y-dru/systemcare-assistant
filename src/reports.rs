@@ -1,3 +1,4 @@
+use crate::result::{DiagnosticReport, Severity, Status, STREAM_MARKER};
 use serde_json::{json, Value};
 use std::env;
 use std::fs::{self, DirBuilder, OpenOptions};
@@ -12,6 +13,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const METADATA: &str = "@systemcare:report:";
 const STAGES: &str = "@systemcare:stages:";
 const PROGRESS: &str = "@systemcare:progress:";
+const METADATA_TAIL_LIMIT: u64 = 256 * 1024;
 
 pub(crate) fn state_directory() -> io::Result<PathBuf> {
     let base = env::var_os("XDG_STATE_HOME")
@@ -56,6 +58,7 @@ pub fn record_full(scheduled: bool) -> io::Result<ExitCode> {
         .arg("full")
         .env_remove("SYSTEMCARE_GUI_JOB")
         .env("SYSTEMCARE_RECORD_STAGES", "1")
+        .env("SYSTEMCARE_REPORT_ID", &id)
         .stdin(Stdio::null())
         .stdout(Stdio::from(stdout))
         .stderr(Stdio::from(stderr));
@@ -73,10 +76,18 @@ pub fn record_full(scheduled: bool) -> io::Result<ExitCode> {
     let mut chunk = Vec::new();
     let mut write_error = None;
     let mut issues = Vec::new();
+    let mut structured_report: Option<DiagnosticReport> = None;
     while reader.read_until(b'\n', &mut chunk)? != 0 {
         if chunk.starts_with(PROGRESS.as_bytes()) {
             let _ = console.write_all(&chunk);
             let _ = console.flush();
+            chunk.clear();
+            continue;
+        }
+        if let Some(data) = chunk.strip_prefix(STREAM_MARKER.as_bytes()) {
+            if let Ok(report) = serde_json::from_slice::<DiagnosticReport>(data) {
+                structured_report = Some(report);
+            }
             chunk.clear();
             continue;
         }
@@ -102,19 +113,44 @@ pub fn record_full(scheduled: bool) -> io::Result<ExitCode> {
         return Err(error);
     }
     writeln!(report, "\nКод завершения: {status}")?;
-    let result = match status.code() {
-        Some(0) => "complete",
-        Some(1) if !issues.is_empty() => "findings",
-        Some(3) => "partial",
-        _ => "error",
-    };
+    let result = structured_report
+        .as_ref()
+        .map(|report| report.status.as_str())
+        .unwrap_or(match status.code() {
+            Some(0) => "complete",
+            Some(1) if !issues.is_empty() => "findings",
+            Some(3) => "partial",
+            _ => "error",
+        });
+    if let Some(report) = &structured_report {
+        issues = report
+            .checks
+            .iter()
+            .filter(|check| {
+                matches!(check.status, Status::Findings | Status::Error)
+                    || check
+                        .findings
+                        .iter()
+                        .any(|finding| finding.severity == Severity::Error)
+            })
+            .flat_map(|check| {
+                check
+                    .findings
+                    .iter()
+                    .map(|finding| format!("{}: {}", finding.code, finding.message))
+            })
+            .collect();
+    }
     if result == "error" && issues.is_empty() {
         issues.push("Диагностика завершилась с ошибкой.".into());
     }
-    let metadata = json!({
+    let mut metadata = json!({
         "origin": if scheduled { "scheduled" } else { "manual" },
         "status": result, "exit_code": status.code(), "issues": issues
     });
+    if let Some(report) = &structured_report {
+        metadata["diagnostic_report"] = json!(report);
+    }
     writeln!(report, "{METADATA}{metadata}")?;
     report.sync_all()?;
     let finished = dir.join(format!("{id}.txt"));
@@ -245,9 +281,10 @@ fn open_report(dir: &Path, id: &str) -> io::Result<fs::File> {
 fn read_metadata(dir: &Path, id: &str) -> io::Result<Value> {
     let mut file = open_report(dir, id)?;
     let len = file.metadata()?.len();
-    file.seek(SeekFrom::Start(len.saturating_sub(8192)))?;
+    let read_len = len.min(METADATA_TAIL_LIMIT);
+    file.seek(SeekFrom::Start(len.saturating_sub(read_len)))?;
     let mut tail = Vec::new();
-    file.take(8192).read_to_end(&mut tail)?;
+    file.take(read_len).read_to_end(&mut tail)?;
     let tail = String::from_utf8_lossy(&tail);
     for line in tail.lines().rev() {
         if let Some(raw) = line.strip_prefix(METADATA) {
@@ -447,4 +484,64 @@ pub fn finish_cancelled(id: &str) -> io::Result<()> {
     fs::remove_file(partial)?;
     println!("Частичный отчёт сохранён.");
     Ok(())
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture(name: &str) -> (PathBuf, PathBuf) {
+        let root = env::temp_dir().join(format!(
+            "systemcare-reports-{name}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let reports = root.join("reports");
+        fs::create_dir_all(&reports).unwrap();
+        (root, reports)
+    }
+
+    #[test]
+    fn metadata_tail_preserves_structured_diagnostic_report() {
+        let (root, reports) = fixture("structured");
+        let id = "1700000000000-42";
+        let diagnostic =
+            DiagnosticReport::new(id.into(), "full", 1_700_000_000_000, 25, Vec::new());
+        let metadata = json!({
+            "origin": "manual",
+            "status": "partial",
+            "diagnostic_report": diagnostic,
+        });
+        let padding = "x".repeat(16 * 1024);
+        fs::write(
+            reports.join(format!("{id}.txt")),
+            format!("{padding}\n{METADATA}{metadata}\n"),
+        )
+        .unwrap();
+
+        let loaded = read_metadata(&reports, id).unwrap();
+        assert_eq!(loaded["status"], "partial");
+        assert_eq!(loaded["diagnostic_report"]["schema_version"], 1);
+        assert_eq!(loaded["diagnostic_report"]["profile"], "full");
+        assert_eq!(loaded["diagnostic_report"]["status"], "complete");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn legacy_reports_without_metadata_are_still_classified() {
+        let (root, reports) = fixture("legacy");
+        let id = "1700000000000-43";
+        fs::write(
+            reports.join(format!("{id}.txt")),
+            "Проверка завершена.\nКод завершения: exit status: 3\n",
+        )
+        .unwrap();
+
+        let loaded = read_metadata(&reports, id).unwrap();
+        assert_eq!(loaded["origin"], "unknown");
+        assert_eq!(loaded["status"], "partial");
+        fs::remove_dir_all(root).unwrap();
+    }
 }

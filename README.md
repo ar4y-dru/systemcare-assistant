@@ -71,6 +71,35 @@ systemcare schedule add monthly last 09:00
 Для cron SystemCareAssistant добавляет защиту от запуска 28–31 числа в месяце,
 где этот день не является последним.
 
+## Структурированная диагностика
+
+Для автоматизации и интеграции предусмотрен стабильный машиночитаемый формат:
+
+```sh
+systemcare diagnose quick --json
+systemcare diagnose storage --json --include-output
+```
+
+Доступные профили: `quick` (батарея и события ядра), `storage` (пакеты,
+файловые системы и SMART), `boot` (загрузка и обновления ядра) и `full` (все
+проверки и тест памяти). Без аргумента используется `quick`.
+
+Результат содержит версию схемы, профиль, сведения об окружении, сводку,
+отдельные проверки и замечания с устойчивыми кодами, например
+`integrity.findings`, `smart.failure` или `kernel.updates_available`. Контракт
+описан в [JSON Schema v1](schemas/diagnostic-report-v1.schema.json).
+
+Коды возврата: `0` — проверка завершена без замечаний, `1` — найдены
+замечания или доступны обновления, `3` — данные получены не полностью,
+`4` — ошибка запуска или обработки отчёта.
+
+По умолчанию технический вывод команд в JSON не включается. Флаг
+`--include-output` добавляет его в поле `evidence`. Такой вывод может содержать
+имена пользователей, пути, серийные номера устройств и другие локальные данные:
+проверьте его перед публикацией. Полные отчёты, сохранённые через
+`systemcare full --save`, также содержат структурированное поле
+`diagnostic_report` в `systemcare reports --history --json`.
+
 ## Сборка и проверки
 
 Из корня проекта в PowerShell с Docker и Python 3 (архив сначала собираем отдельно
@@ -82,7 +111,8 @@ python scripts/package-linux-zip.py target/staging/systemcare target/staging/sys
 .\tests\matrix.ps1 -Output target/staging -ReuseBinary
 ```
 
-Сборка включает `cargo test --locked`. CLI-матрица запускает бинарник на Arch,
+CI выполняет `cargo fmt --check`, `cargo test --locked`, Clippy, ShellCheck,
+проверки Python и метаданных пакетов. CLI-матрица запускает бинарник на Arch,
 Debian, Ubuntu, Fedora, openSUSE и Alpine. Скрипт упаковки сохраняет права `0755`
 и создаёт одинаковый ZIP при повторной упаковке того же бинарника в той же среде.
 

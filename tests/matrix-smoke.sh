@@ -10,6 +10,13 @@ grep -Fq '"reports": []' /tmp/systemcare-history.json
 grep -xq on /tmp/notify-mode
 /systemcare reports --notifications off >/tmp/notify-mode
 grep -xq off /tmp/notify-mode
+diagnose_code=0
+/systemcare diagnose quick --json >/tmp/systemcare-diagnose.json || diagnose_code=$?
+case "$diagnose_code" in 0|1|3) ;; *) cat /tmp/systemcare-diagnose.json; exit 1 ;; esac
+grep -Fq '"schema_version": 1' /tmp/systemcare-diagnose.json
+grep -Fq '"kind": "systemcare.diagnostic_report"' /tmp/systemcare-diagnose.json
+grep -Fq '"profile": "quick"' /tmp/systemcare-diagnose.json
+grep -Fq '"checks": [' /tmp/systemcare-diagnose.json
 /systemcare health --json >/tmp/health.json
 grep -q '"devices":' /tmp/health.json
 /systemcare boot --json >/tmp/boot.json
