@@ -85,23 +85,30 @@ proc exercise {} {
             if {[send $app {.supportPreview.save instate !disabled}]} break
             after 50
         }
+        assert [expr {[send $app {.supportPreview.save instate !disabled}]}] "Support preview did not finish"
         set bundle [send $app {.supportPreview.report.value get 1.0 end-1c}]
-        assert [expr {[string first "Отчёт для поддержки" $bundle] >= 0}] "Support preview was not opened"
-        assert [expr {[string first "Ошибки текущей загрузки" $bundle] < 0}] "Unexpected boot logs in support preview"
+        assert [expr {[string first {"kind": "systemcare.support_bundle"} $bundle] >= 0}] "Structured support bundle was not opened"
+        assert [expr {[string first {"latest_diagnostic_report"} $bundle] >= 0}] "Latest structured diagnostic report is missing"
+        assert [expr {[string first {"boot_errors"} $bundle] < 0}] "Unexpected boot logs in support preview"
         assert [expr {[string first "private-test-journal-entry" $bundle] < 0}] "Support preview contains unrelated journal data"
         send $app {
+            file delete -force /tmp/systemcare-support-export.json
             rename tk_getSaveFile originalGetSaveFile
-            proc tk_getSaveFile {args} {return /tmp/systemcare-support-export.txt}
+            proc tk_getSaveFile {args} {return /tmp/systemcare-support-export.json}
             .supportPreview.save invoke
             rename tk_getSaveFile {}
             rename originalGetSaveFile tk_getSaveFile
             destroy .supportPreview
         }
-        set exported [open /tmp/systemcare-support-export.txt r]
+        set exported [open /tmp/systemcare-support-export.json r]
         fconfigure $exported -encoding utf-8
         set content [read $exported]
         close $exported
-        assert [expr {$content eq $bundle}] "Exported support report differs from preview"
+        assert [expr {[string first {"kind": "systemcare.support_bundle"} $content] >= 0}] "Exported support bundle is not structured JSON"
+        assert [expr {[string first {"boot_errors"} $content] < 0}] "Exported bundle includes unselected boot logs"
+        assert [expr {[string first "private-test-journal-entry" $content] < 0}] "Exported bundle leaks journal data"
+        file stat /tmp/systemcare-support-export.json metadata
+        assert [expr {($metadata(mode) & 077) == 0}] "Support bundle is accessible to other users"
     }
     if {[info exists ::env(SCHEDULE_FIXTURES)]} {
         send $app {.body.bar.more invoke; .checks.schedule invoke}

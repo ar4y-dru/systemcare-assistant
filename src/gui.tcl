@@ -1255,33 +1255,34 @@ proc openSupport {} {
     set supportErrors 0
     set supportServices 0
     toplevel .support
-    wm title .support "Отчёт для поддержки"
+    wm title .support "Безопасный пакет для поддержки"
     wm transient .support .
     .support configure -background "#eef3f9"
     label .support.title -font SectionFont -text "Что включить в отчёт" -anchor w \
         -background "#eef3f9" -foreground "#152d46"
     pack .support.title -fill x -padx 22 -pady {16 8}
-    label .support.summary -text "Версия приложения, дистрибутив, ядро и итог последней проверки." \
-        -anchor w -justify left -wraplength 360 -background "#eef3f9" -foreground "#425971"
+    label .support.summary -text "Версия приложения, окружение, итог последней диагностики и сохранённый структурированный отчёт. Чувствительные данные автоматически редактируются, но результат необходимо просмотреть перед публикацией." \
+        -anchor w -justify left -wraplength 390 -background "#eef3f9" -foreground "#425971"
     pack .support.summary -fill x -padx 22 -pady {0 8}
-    ttk::checkbutton .support.services -text "Сбойные службы" -variable supportServices
-    ttk::checkbutton .support.errors -text "Ошибки загрузки (могут содержать имена и пути)" -variable supportErrors
+    ttk::checkbutton .support.services -text "Сбойные службы (имена и состояния)" -variable supportServices
+    ttk::checkbutton .support.errors -text "Ошибки загрузки (могут содержать пути и другие данные)" -variable supportErrors
     pack .support.services .support.errors -anchor w -padx 22 -pady {0 6}
-    ttk::button .support.preview -style Primary.TButton -text "Открыть предпросмотр" -command {
-        set args {support}
-        if {$supportServices} {lappend args --failed-services}
-        if {$supportErrors} {lappend args --boot-errors}
+    ttk::button .support.preview -style Primary.TButton -text "Собрать безопасный пакет" -command {
+        set flags {}
+        if {$supportServices} {lappend flags --failed-services}
+        if {$supportErrors} {lappend flags --boot-errors}
         destroy .support
-        openSupportPreview $args
+        openSupportPreview $flags
     }
     pack .support.preview -anchor e -padx 22 -pady {4 16}
 }
 
-proc openSupportPreview {arguments} {
-    global env supportMessage supportChannel
-    set supportMessage "Подготавливаю отчёт…"
+proc openSupportPreview {flags} {
+    global env supportFlags supportMessage supportChannel
+    set supportFlags $flags
+    set supportMessage "Собираю и редактирую пакет поддержки…"
     toplevel .supportPreview
-    wm title .supportPreview "Предпросмотр отчёта для поддержки"
+    wm title .supportPreview "Предпросмотр безопасного пакета"
     wm transient .supportPreview .
     .supportPreview configure -background "#eef3f9"
     frame .supportPreview.report -background "#ffffff"
@@ -1294,10 +1295,11 @@ proc openSupportPreview {arguments} {
     label .supportPreview.message -textvariable supportMessage -anchor w -wraplength 480 -justify left \
         -background "#eef3f9" -foreground "#425971"
     pack .supportPreview.message -fill x -padx 20 -pady {0 6}
-    ttk::button .supportPreview.save -style Primary.TButton -text "Сохранить отчёт…" -command exportSupport
+    ttk::button .supportPreview.save -style Primary.TButton -text "Сохранить JSON…" -command exportSupport
     .supportPreview.save state disabled
     ttk::button .supportPreview.close -style Quiet.TButton -text "Закрыть" -command {destroy .supportPreview}
     pack .supportPreview.close .supportPreview.save -side right -padx {0 10} -pady {0 14}
+    set arguments [list support export --output - {*}$flags]
     if {[catch {open [list | $env(SYSTEMCARE_EXECUTABLE) {*}$arguments 2>@1] r} channel]} {
         set supportMessage $channel
         return
@@ -1321,19 +1323,20 @@ proc readSupport {channel} {
     fconfigure $channel -blocking 1
     set failed [catch {close $channel} error]
     if {!$current} {return}
-    set supportMessage [expr {$failed ? $error : ""}]
+    set supportMessage [expr {$failed ? $error : "Пакет готов. Просмотрите содержимое перед отправкой."}]
     if {!$failed} {.supportPreview.save state !disabled}
 }
 
 proc exportSupport {} {
-    global supportMessage
-    set path [tk_getSaveFile -parent .supportPreview -title "Сохранить отчёт" \
-        -initialfile systemcare-support.txt -defaultextension .txt]
+    global env supportFlags supportMessage
+    set path [tk_getSaveFile -parent .supportPreview -title "Сохранить безопасный пакет" \
+        -initialfile systemcare-support.json -defaultextension .json \
+        -filetypes {{{Пакет поддержки JSON} {.json}} {{Все файлы} *}}]
     if {$path eq ""} {return}
-    if {[catch {saveText $path [.supportPreview.report.value get 1.0 end-1c]} error]} {
-        set supportMessage "Не удалось сохранить отчёт: $error"
+    if {[catch {exec $env(SYSTEMCARE_EXECUTABLE) support export --output $path --force {*}$supportFlags 2>@1} error]} {
+        set supportMessage "Не удалось сохранить пакет: $error"
     } else {
-        set supportMessage "Отчёт сохранён."
+        set supportMessage "Безопасный пакет сохранён: $path"
     }
 }
 

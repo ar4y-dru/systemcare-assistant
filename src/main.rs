@@ -48,6 +48,7 @@ const HELP: &str = "SystemCareAssistant
   boot [--json]    время загрузки, сбойные службы и ошибки
   support [--json] [--failed-services] [--boot-errors]  отчёт для поддержки
   support export [--output PATH] [--all] [--force]  безопасный пакет для поддержки
+  support export [--failed-services] [--boot-errors]  выбрать дополнительные разделы
   events [24|48|72]
   kernel           проверить обновления ядра
   cleanup          выбрать пакеты для очистки
