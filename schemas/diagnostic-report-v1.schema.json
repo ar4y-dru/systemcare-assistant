@@ -1,0 +1,202 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/ar4y-dru/systemcare-assistant/blob/main/schemas/diagnostic-report-v1.schema.json",
+  "title": "SystemCareAssistant diagnostic report v1",
+  "description": "Versioned machine-readable result of a SystemCareAssistant diagnostic run.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "schema",
+    "kind",
+    "id",
+    "app_version",
+    "profile",
+    "status",
+    "started_unix_ms",
+    "duration_ms",
+    "environment",
+    "summary",
+    "checks",
+    "findings"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 1
+    },
+    "schema": {
+      "const": "https://github.com/ar4y-dru/systemcare-assistant/blob/main/schemas/diagnostic-report-v1.schema.json"
+    },
+    "kind": {
+      "const": "systemcare.diagnostic_report"
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^[0-9]+-[0-9]+$"
+    },
+    "app_version": {
+      "type": "string",
+      "minLength": 1
+    },
+    "profile": {
+      "enum": ["quick", "storage", "boot", "full"]
+    },
+    "status": {
+      "$ref": "#/$defs/status"
+    },
+    "started_unix_ms": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "duration_ms": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "environment": {
+      "$ref": "#/$defs/environment"
+    },
+    "summary": {
+      "$ref": "#/$defs/summary"
+    },
+    "checks": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/check"
+      }
+    },
+    "findings": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/finding"
+      }
+    }
+  },
+  "$defs": {
+    "status": {
+      "enum": ["complete", "findings", "partial", "error"]
+    },
+    "severity": {
+      "enum": ["info", "warning", "error"]
+    },
+    "finding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["code", "severity", "check_id", "message"],
+      "properties": {
+        "code": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_]*(\\.[a-z][a-z0-9_]*)+$"
+        },
+        "severity": {
+          "$ref": "#/$defs/severity"
+        },
+        "check_id": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_]*$"
+        },
+        "message": {
+          "type": "string",
+          "minLength": 1
+        },
+        "recommendation": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "evidence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["stdout", "stderr", "truncated"],
+      "properties": {
+        "stdout": {
+          "type": "string"
+        },
+        "stderr": {
+          "type": "string"
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      }
+    },
+    "check": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "label", "status", "exit_code", "duration_ms", "findings"],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_]*$"
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1
+        },
+        "status": {
+          "$ref": "#/$defs/status"
+        },
+        "exit_code": {
+          "type": ["integer", "null"]
+        },
+        "duration_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "findings": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/finding"
+          }
+        },
+        "evidence": {
+          "$ref": "#/$defs/evidence"
+        }
+      }
+    },
+    "environment": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["distribution", "kernel", "architecture"],
+      "properties": {
+        "distribution": {
+          "type": ["string", "null"]
+        },
+        "kernel": {
+          "type": ["string", "null"]
+        },
+        "architecture": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "summary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["total", "complete", "findings", "partial", "error"],
+      "properties": {
+        "total": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "complete": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "findings": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "partial": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "error": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    }
+  }
+}

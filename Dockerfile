@@ -3,6 +3,7 @@ WORKDIR /build
 RUN target="$(rustc -vV | sed -n 's/^host: \(.*\)-gnu$/\1-musl/p')" && rustup target add "$target"
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
+COPY schemas ./schemas
 RUN --mount=type=cache,target=/usr/local/cargo/registry set -eu; \
     target="$(rustc -vV | sed -n 's/^host: \(.*\)-gnu$/\1-musl/p')"; \
     cargo test --locked; \
@@ -17,6 +18,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends libgtk-4-dev pk
 WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
+COPY schemas ./schemas
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,id=systemcare-wayland-target,target=/build/target \
     cargo build --release --locked --features wayland && cp target/release/systemcare /systemcare

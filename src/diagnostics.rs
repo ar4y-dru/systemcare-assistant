@@ -1,7 +1,9 @@
 use super::{dependency, privilege, progress, system_tool};
+use crate::result::{CheckResult, DiagnosticReport, Finding, Severity, Status, STREAM_MARKER};
 use std::fs;
 use std::io;
 use std::process::{Command, ExitStatus};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
@@ -651,20 +653,81 @@ pub fn memory(install: bool) -> Check {
     Ok(Outcome::Complete)
 }
 
+fn structured_check(
+    id: &'static str,
+    label: &'static str,
+    duration_ms: u64,
+    result: &Check,
+) -> CheckResult {
+    let (status, findings) = match result {
+        Ok(Outcome::Complete) => (Status::Complete, Vec::new()),
+        Ok(Outcome::Findings) => (
+            Status::Findings,
+            vec![Finding::new(
+                format!("{id}.findings"),
+                Severity::Warning,
+                id,
+                "Проверка обнаружила замечания.",
+            )
+            .with_recommendation("Изучите подробности этапа и выполните рекомендации диагностики.")],
+        ),
+        Ok(Outcome::Unavailable) => (
+            Status::Partial,
+            vec![Finding::new(
+                format!("{id}.partial"),
+                Severity::Warning,
+                id,
+                "Часть данных недоступна, результат проверки неполный.",
+            )
+            .with_recommendation(
+                "Проверьте права доступа, оборудование и установленные зависимости, затем повторите проверку.",
+            )],
+        ),
+        Err(error) => (
+            Status::Partial,
+            vec![Finding::new(
+                format!("{id}.failed"),
+                Severity::Error,
+                id,
+                format!("Этап не завершён: {error}"),
+            )
+            .with_recommendation("Просмотрите сообщение об ошибке и повторите диагностику после устранения причины.")],
+        ),
+    };
+    CheckResult {
+        id: id.to_owned(),
+        label: label.to_owned(),
+        status,
+        exit_code: None,
+        duration_ms,
+        findings,
+        evidence: None,
+    }
+}
+
 pub fn full() -> Check {
+    let started_at = Instant::now();
+    let started_unix_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|value| value.as_millis() as u64)
+        .unwrap_or(0);
     progress::report(1, "Полная диагностика · подготовка");
     println!(
         "Система: {}",
         super::release_value("PRETTY_NAME").unwrap_or_else(|| "Linux".into())
     );
-    type CheckEntry = (&'static str, fn() -> Check);
+    type CheckEntry = (&'static str, &'static str, fn() -> Check);
     let checks: [CheckEntry; 7] = [
-        ("Целостность пакетов", || integrity(None)),
-        ("Файловая система", || {
+        ("integrity", "Целостность пакетов", || {
+            integrity(None)
+        }),
+        ("filesystem", "Файловая система", || {
             filesystem_at(std::path::Path::new("/"), false, false)
         }),
-        ("Оперативная память", || memory(false)),
-        ("Батарея", || {
+        ("memory", "Оперативная память", || {
+            memory(false)
+        }),
+        ("battery", "Батарея", || {
             super::battery_status().map(|found| {
                 if found {
                     Outcome::Complete
@@ -673,27 +736,30 @@ pub fn full() -> Check {
                 }
             })
         }),
-        ("События ядра", || {
+        ("events", "События ядра", || {
             super::events("24").map(|()| Outcome::Complete)
         }),
-        ("Обновления ядра", || {
+        ("kernel", "Обновления ядра", || {
             super::kernel::check().map(|()| Outcome::Complete)
         }),
-        ("SMART накопителей", || {
+        ("smart", "SMART накопителей", || {
             super::smart(false).map(|()| Outcome::Complete)
         }),
     ];
     let mut findings = false;
     let mut incomplete = false;
     let mut summary = Vec::new();
+    let mut structured_checks = Vec::with_capacity(checks.len());
     let total = checks.len();
-    for (index, (label, check)) in checks.into_iter().enumerate() {
+    for (index, (id, label, check)) in checks.into_iter().enumerate() {
         let start = (5 + index * 90 / total) as u8;
         let end = (5 + (index + 1) * 90 / total) as u8;
         progress::report(start, &format!("Полная диагностика · {label}"));
         println!("\n=== {label} ===");
+        let check_started = Instant::now();
         let check_result = progress::with_span(start, end, check);
-        let result = match check_result {
+        let duration_ms = check_started.elapsed().as_millis() as u64;
+        let result = match &check_result {
             Ok(Outcome::Complete) => "выполнено",
             Ok(Outcome::Findings) => {
                 findings = true;
@@ -709,6 +775,7 @@ pub fn full() -> Check {
                 "этап не завершён"
             }
         };
+        structured_checks.push(structured_check(id, label, duration_ms, &check_result));
         summary.push((label, result));
         progress::report(end, &format!("{label} · этап обработан"));
     }
@@ -716,6 +783,20 @@ pub fn full() -> Check {
     println!("\n=== Итоги ===");
     for (label, result) in &summary {
         println!("{label}: {result}");
+    }
+    if let Some(id) = std::env::var("SYSTEMCARE_REPORT_ID")
+        .ok()
+        .filter(|value| !value.is_empty())
+    {
+        let report = DiagnosticReport::new(
+            id,
+            "full",
+            started_unix_ms,
+            started_at.elapsed().as_millis() as u64,
+            structured_checks,
+        );
+        let encoded = serde_json::to_string(&report).map_err(io::Error::other)?;
+        println!("{STREAM_MARKER}{encoded}");
     }
     if std::env::var_os("SYSTEMCARE_RECORD_STAGES").is_some() {
         let issues = summary
