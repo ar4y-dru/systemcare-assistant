@@ -3,7 +3,10 @@ use gtk::{gdk, gio, glib, prelude::*};
 use std::io;
 use std::process::Command;
 use std::time::Duration;
-use std::{cell::RefCell, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
 
 pub fn run() -> io::Result<()> {
     if std::env::var_os("WAYLAND_DISPLAY").is_none_or(|value| value.is_empty()) {
@@ -34,7 +37,7 @@ fn window(app: &gtk::Application) {
     for (title, command) in [
         ("Загрузка", "boot"),
         ("Батарея и диски", "health"),
-        ("Отчёт для поддержки", "support"),
+        ("Безопасный пакет", "support"),
     ] {
         let button = gtk::Button::with_label(title);
         actions.append(&button);
@@ -42,9 +45,9 @@ fn window(app: &gtk::Application) {
         button.set_action_target_value(Some(&command.to_variant()));
     }
     let copy = gtk::Button::from_icon_name("edit-copy-symbolic");
-    copy.set_tooltip_text(Some("Копировать журнал"));
+    copy.set_tooltip_text(Some("Копировать журнал или пакет"));
     let save = gtk::Button::from_icon_name("document-save-symbolic");
-    save.set_tooltip_text(Some("Сохранить журнал"));
+    save.set_tooltip_text(Some("Сохранить журнал или безопасный пакет"));
     header.pack_end(&copy);
     header.pack_end(&save);
     window.set_titlebar(Some(&header));
@@ -78,6 +81,8 @@ fn window(app: &gtk::Application) {
     body.append(&status);
     window.set_child(Some(&body));
     let read = gio::SimpleAction::new("read", Some(glib::VariantTy::STRING));
+    let support_mode = Rc::new(Cell::new(false));
+    let support_mode_for_read = support_mode.clone();
     let status_for_read = status.clone();
     let buffer_for_read = buffer.clone();
     read.connect_activate(move |action, arg| {
@@ -86,12 +91,21 @@ fn window(app: &gtk::Application) {
             return;
         };
         let command = command.to_owned();
+        let is_support = command == "support";
+        support_mode_for_read.set(is_support);
         action.set_enabled(false);
         status_for_read.set_text("Проверка выполняется…");
         let (send, receive) = std::sync::mpsc::sync_channel(1);
         std::thread::spawn(move || {
-            let result = std::env::current_exe()
-                .and_then(|executable| Command::new(executable).arg(command).output());
+            let result = std::env::current_exe().and_then(|executable| {
+                let mut process = Command::new(executable);
+                if is_support {
+                    process.args(["support", "export", "--output", "-"]);
+                } else {
+                    process.arg(&command);
+                }
+                process.output()
+            });
             let _ = send.send(result);
         });
         let action = action.clone();
@@ -110,7 +124,11 @@ fn window(app: &gtk::Application) {
                     text.push_str(&String::from_utf8_lossy(&output.stderr));
                     buffer.set_text(&text);
                     status.set_text(if output.status.success() {
-                        "Готово"
+                        if is_support {
+                            "Пакет поддержки готов — проверьте перед отправкой"
+                        } else {
+                            "Готово"
+                        }
                     } else {
                         "Проверка завершилась с ошибкой"
                     });
@@ -135,6 +153,7 @@ fn window(app: &gtk::Application) {
     let parent = window.downgrade();
     let save_buffer = buffer.clone();
     let save_status = status.clone();
+    let save_support_mode = support_mode.clone();
     // Native dialogs need an owner until response; they are not GTK toplevel widgets.
     let save_dialog = Rc::new(RefCell::new(None::<gtk::FileChooserNative>));
     let dialog_owner = save_dialog.clone();
@@ -146,14 +165,23 @@ fn window(app: &gtk::Application) {
         let Some(window) = parent.upgrade() else {
             return;
         };
+        let is_support = save_support_mode.get();
         let dialog = gtk::FileChooserNative::builder()
-            .title("Сохранить журнал")
+            .title(if is_support {
+                "Сохранить безопасный пакет"
+            } else {
+                "Сохранить журнал"
+            })
             .transient_for(&window)
             .modal(true)
             .action(gtk::FileChooserAction::Save)
             .accept_label("Сохранить")
             .build();
-        dialog.set_current_name("systemcare.txt");
+        dialog.set_current_name(if is_support {
+            "systemcare-support.json"
+        } else {
+            "systemcare.txt"
+        });
         let text = save_buffer.text(&save_buffer.start_iter(), &save_buffer.end_iter(), true);
         let status = save_status.clone();
         let owner = Rc::downgrade(&dialog_owner);
@@ -163,10 +191,18 @@ fn window(app: &gtk::Application) {
                     .file()
                     .and_then(|file| file.path())
                     .ok_or_else(|| io::Error::other("Выберите локальный файл."))
-                    .and_then(|path| std::fs::write(path, text.as_bytes()));
+                    .and_then(|path| {
+                        if is_support {
+                            export_support_bundle(&path)?;
+                            Ok("Безопасный пакет сохранён (JSON, права 0600)".to_owned())
+                        } else {
+                            std::fs::write(path, text.as_bytes())?;
+                            Ok("Журнал сохранён".to_owned())
+                        }
+                    });
                 match result {
-                    Ok(()) => status.set_text("Журнал сохранён"),
-                    Err(error) => status.set_text(&format!("Не удалось сохранить журнал: {error}")),
+                    Ok(message) => status.set_text(&message),
+                    Err(error) => status.set_text(&format!("Не удалось сохранить данные: {error}")),
                 }
             }
             dialog.destroy();
@@ -188,12 +224,19 @@ fn window(app: &gtk::Application) {
                 }
                 glib::timeout_future(Duration::from_millis(80)).await;
             }
+            assert!(read.is_enabled(), "support export timed out");
             assert!(buffer
                 .text(&buffer.start_iter(), &buffer.end_iter(), true)
-                .contains("Отчёт для поддержки"));
+                .contains("\"kind\": \"systemcare.support_bundle\""));
+            assert_eq!(
+                status.text(),
+                "Пакет поддержки готов — проверьте перед отправкой"
+            );
             copy.emit_clicked();
             let copied = clipboard.read_text_future().await.expect("clipboard");
-            assert!(copied.is_some_and(|text| text.contains("Отчёт для поддержки")));
+            assert!(
+                copied.is_some_and(|text| text.contains("\"kind\": \"systemcare.support_bundle\""))
+            );
             let dialog = gtk::MessageDialog::builder()
                 .transient_for(&window)
                 .modal(true)
@@ -214,8 +257,10 @@ fn window(app: &gtk::Application) {
             assert!(chooser.is_visible());
             chooser.emit_by_name::<()>("response", &[&gtk::ResponseType::Cancel.into_glib()]);
             assert!(save_dialog.borrow().is_none());
-            let export_path = std::env::temp_dir()
-                .join(format!("systemcare-export-test-{}.txt", std::process::id()));
+            let export_path = std::env::temp_dir().join(format!(
+                "systemcare-support-test-{}.json",
+                std::process::id()
+            ));
             let reservation = std::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
@@ -236,15 +281,63 @@ fn window(app: &gtk::Application) {
             glib::timeout_future(Duration::from_millis(300)).await;
             chooser.emit_by_name::<()>("response", &[&gtk::ResponseType::Accept.into_glib()]);
             assert!(save_dialog.borrow().is_none());
+            assert_eq!(
+                status.text(),
+                "Безопасный пакет сохранён (JSON, права 0600)"
+            );
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&export_path)
+                    .expect("support export metadata")
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+            assert!(std::fs::read_to_string(&export_path)
+                .expect("read exported support bundle")
+                .contains("\"kind\": \"systemcare.support_bundle\""));
+            std::fs::remove_file(&export_path).expect("remove support export test file");
+            read.activate(Some(&"boot".to_variant()));
+            for _ in 0..50 {
+                if read.is_enabled() {
+                    break;
+                }
+                glib::timeout_future(Duration::from_millis(80)).await;
+            }
+            assert!(read.is_enabled(), "boot timed out");
+            let journal_path = std::env::temp_dir().join(format!(
+                "systemcare-journal-test-{}.txt",
+                std::process::id()
+            ));
+            let reservation = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&journal_path)
+                .expect("reserve journal test file");
+            drop(reservation);
+            save.emit_clicked();
+            glib::timeout_future(Duration::from_millis(300)).await;
+            let chooser = save_dialog
+                .borrow()
+                .as_ref()
+                .expect("journal save dialog owner")
+                .clone();
+            chooser
+                .set_file(&gio::File::for_path(&journal_path))
+                .expect("select journal file");
+            glib::timeout_future(Duration::from_millis(300)).await;
+            chooser.emit_by_name::<()>("response", &[&gtk::ResponseType::Accept.into_glib()]);
+            assert!(save_dialog.borrow().is_none());
             assert_eq!(status.text(), "Журнал сохранён");
             assert_eq!(
-                std::fs::read_to_string(&export_path).expect("read exported journal"),
+                std::fs::read_to_string(&journal_path).expect("read exported journal"),
                 buffer
                     .text(&buffer.start_iter(), &buffer.end_iter(), true)
                     .as_str()
             );
-            std::fs::remove_file(export_path).expect("remove export test file");
-            println!("WAYLAND_FILE_CHOOSER_PASS cancel reopen export");
+            std::fs::remove_file(&journal_path).expect("remove journal test file");
+            println!("WAYLAND_FILE_CHOOSER_PASS cancel reopen support journal export");
             println!(
                 "WAYLAND_PASS scale={} size={}x{}",
                 window.scale_factor(),
@@ -254,4 +347,22 @@ fn window(app: &gtk::Application) {
             app.quit();
         });
     }
+}
+
+fn export_support_bundle(path: &std::path::Path) -> io::Result<()> {
+    let executable = std::env::current_exe()?;
+    let output = Command::new(executable)
+        .args(["support", "export", "--output"])
+        .arg(path)
+        .arg("--force")
+        .output()?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let detail = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+    Err(io::Error::other(if detail.is_empty() {
+        "Команда support export завершилась с ошибкой.".to_owned()
+    } else {
+        detail
+    }))
 }
