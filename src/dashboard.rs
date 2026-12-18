@@ -3,12 +3,13 @@ use serde_json::{json, Map, Value};
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const HEALTH_USAGE: &str = "systemcare health [--record] [--json] [--install]";
-const SUPPORT_USAGE: &str = "systemcare support [--json] [--boot-errors] [--failed-services]";
+const SUPPORT_USAGE: &str = "systemcare support [--json] [--boot-errors] [--failed-services]\nsystemcare support export [--output PATH] [--all] [--failed-services] [--boot-errors] [--force]";
+const SUPPORT_EXPORT_USAGE: &str = "systemcare support export [--output PATH] [--all] [--failed-services] [--boot-errors] [--force]";
 
 fn collect(tool: &str, args: &[&str]) -> io::Result<String> {
     let path = system_tool(tool).ok_or_else(|| io::Error::other(format!("{tool} недоступен.")))?;
@@ -132,14 +133,7 @@ pub fn boot(args: &[&str]) -> io::Result<()> {
     Ok(())
 }
 
-pub fn support(args: &[&str]) -> io::Result<()> {
-    crate::progress::report(3, "Отчёт поддержки · сбор сведений");
-    if args
-        .iter()
-        .any(|arg| !matches!(*arg, "--json" | "--failed-services" | "--boot-errors"))
-    {
-        return Err(io::Error::other(SUPPORT_USAGE));
-    }
+fn support_details(with_failed_services: bool, with_boot_errors: bool) -> Value {
     let mut data = json!({
         "schema_version": 1,
         "app_version": env!("CARGO_PKG_VERSION"),
@@ -148,14 +142,214 @@ pub fn support(args: &[&str]) -> io::Result<()> {
         "architecture": std::env::consts::ARCH,
         "last_diagnostics": reports::last_status().unwrap_or(Value::Null)
     });
-    if args.contains(&"--failed-services") {
-        crate::progress::report(30, "Отчёт поддержки · сбойные службы");
+    if with_failed_services {
         data["failed_services"] = section(failed_services());
     }
-    if args.contains(&"--boot-errors") {
-        crate::progress::report(60, "Отчёт поддержки · журнал загрузки");
+    if with_boot_errors {
         data["boot_errors"] = section(boot_errors());
     }
+    data
+}
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|value| value.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn write_private_export(path: &Path, bytes: &[u8], force: bool) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if !parent.is_dir() {
+        return Err(io::Error::other(format!(
+            "Папка для сохранения не найдена: {}",
+            parent.display()
+        )));
+    }
+    if !force && fs::symlink_metadata(path).is_ok() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!(
+                "Файл уже существует: {}. Укажите другое имя или добавьте --force.",
+                path.display()
+            ),
+        ));
+    }
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|value| value.as_nanos())
+        .unwrap_or(0);
+    let temporary = parent.join(format!(
+        ".systemcare-support-{}-{nonce}.tmp",
+        std::process::id()
+    ));
+    let result = (|| {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temporary)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        if force {
+            fs::rename(&temporary, path)
+        } else {
+            fs::hard_link(&temporary, path)
+        }
+    })();
+    let _ = fs::remove_file(&temporary);
+    result
+}
+
+#[derive(Default)]
+struct SupportExportOptions {
+    output: Option<PathBuf>,
+    force: bool,
+    failed_services: bool,
+    boot_errors: bool,
+}
+
+fn parse_support_export(args: &[&str]) -> io::Result<SupportExportOptions> {
+    let mut options = SupportExportOptions::default();
+    let mut index = 0;
+    while index < args.len() {
+        match args[index] {
+            "--output" => {
+                let value = args.get(index + 1).ok_or_else(|| {
+                    io::Error::other("После --output укажите путь к файлу или - для stdout.")
+                })?;
+                if value.is_empty() {
+                    return Err(io::Error::other("Путь для --output не может быть пустым."));
+                }
+                options.output = Some(PathBuf::from(value));
+                index += 2;
+            }
+            "--force" => {
+                options.force = true;
+                index += 1;
+            }
+            "--failed-services" => {
+                options.failed_services = true;
+                index += 1;
+            }
+            "--boot-errors" => {
+                options.boot_errors = true;
+                index += 1;
+            }
+            "--all" => {
+                options.failed_services = true;
+                options.boot_errors = true;
+                index += 1;
+            }
+            _ => return Err(io::Error::other(SUPPORT_EXPORT_USAGE)),
+        }
+    }
+    Ok(options)
+}
+
+fn support_export(args: &[&str]) -> io::Result<()> {
+    if matches!(args, ["--help"] | ["-h"] | ["help"]) {
+        println!("{SUPPORT_EXPORT_USAGE}");
+        return Ok(());
+    }
+    let options = parse_support_export(args)?;
+    crate::progress::report(5, "Пакет поддержки · сбор сведений");
+    let details = support_details(options.failed_services, options.boot_errors);
+    let generated_unix_ms = now_unix_ms();
+    let mut sections = serde_json::Map::new();
+    sections.insert(
+        "last_diagnostics".into(),
+        details["last_diagnostics"].clone(),
+    );
+    if options.failed_services {
+        sections.insert("failed_services".into(), details["failed_services"].clone());
+    }
+    if options.boot_errors {
+        sections.insert("boot_errors".into(), details["boot_errors"].clone());
+    }
+    match reports::latest_diagnostic_report() {
+        Ok(Some(report)) => {
+            sections.insert("latest_diagnostic_report".into(), report);
+        }
+        Ok(None) => {}
+        Err(error) => {
+            sections.insert(
+                "latest_diagnostic_report".into(),
+                json!({"status": "unavailable", "error": error.to_string()}),
+            );
+        }
+    }
+    let mut bundle = json!({
+        "schema_version": 1,
+        "kind": "systemcare.support_bundle",
+        "generated_unix_ms": generated_unix_ms,
+        "app_version": env!("CARGO_PKG_VERSION"),
+        "environment": {
+            "distribution": details["distribution"],
+            "kernel": details["kernel"],
+            "architecture": details["architecture"]
+        },
+        "sections": Value::Object(sections)
+    });
+    crate::progress::report(60, "Пакет поддержки · редактирование данных");
+    let mut redactor = crate::redaction::Redactor::new();
+    redactor.redact_value(&mut bundle);
+    bundle["redaction"] = json!({
+        "version": 1,
+        "replacements": redactor.replacements()
+    });
+    let stdout_output = options
+        .output
+        .as_deref()
+        .is_some_and(|path| path == Path::new("-"));
+    if stdout_output {
+        crate::write_json(&bundle)?;
+        crate::progress::report(100, "Пакет поддержки готов");
+        return Ok(());
+    }
+    let output = options.output.unwrap_or_else(|| {
+        PathBuf::from(
+            chrono::Local::now()
+                .format("systemcare-support-%Y%m%d-%H%M%S.json")
+                .to_string(),
+        )
+    });
+    let mut encoded = serde_json::to_vec_pretty(&bundle).map_err(io::Error::other)?;
+    encoded.push(b'\n');
+    crate::progress::report(80, "Пакет поддержки · сохранение");
+    write_private_export(&output, &encoded, options.force)?;
+    println!("Пакет поддержки сохранён: {}", output.display());
+    println!(
+        "Отредактировано чувствительных фрагментов: {}",
+        redactor.replacements()
+    );
+    crate::progress::report(100, "Пакет поддержки готов");
+    Ok(())
+}
+
+pub fn support(args: &[&str]) -> io::Result<()> {
+    if args.first() == Some(&"export") {
+        return support_export(&args[1..]);
+    }
+    crate::progress::report(3, "Отчёт поддержки · сбор сведений");
+    if args
+        .iter()
+        .any(|arg| !matches!(*arg, "--json" | "--failed-services" | "--boot-errors"))
+    {
+        return Err(io::Error::other(SUPPORT_USAGE));
+    }
+    let with_failed_services = args.contains(&"--failed-services");
+    let with_boot_errors = args.contains(&"--boot-errors");
+    if with_failed_services {
+        crate::progress::report(30, "Отчёт поддержки · сбойные службы");
+    }
+    if with_boot_errors {
+        crate::progress::report(60, "Отчёт поддержки · журнал загрузки");
+    }
+    let data = support_details(with_failed_services, with_boot_errors);
     if args.contains(&"--json") {
         let result = write_json(&data);
         if result.is_ok() {
@@ -198,7 +392,6 @@ pub fn support(args: &[&str]) -> io::Result<()> {
     crate::progress::report(100, "Отчёт поддержки готов");
     Ok(())
 }
-
 fn batteries(root: &Path) -> io::Result<Vec<Value>> {
     Ok(crate::battery::read(root)?
         .into_iter()
@@ -537,6 +730,31 @@ mod tests {
             trend["temperature_c"],
             json!({"delta":-11, "previous_unix_ms":20})
         );
+    }
+
+    #[test]
+    fn export_writer_is_private_and_requires_force_to_overwrite() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!(
+            "systemcare-export-test-{}-{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        fs::create_dir(&root).unwrap();
+        let path = root.join("support.json");
+        write_private_export(&path, b"first\n", false).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"first\n");
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o077, 0);
+        assert_eq!(
+            write_private_export(&path, b"second\n", false)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"first\n");
+        write_private_export(&path, b"second\n", true).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"second\n");
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -35,11 +35,16 @@ check diagnose-human 0,1,3 diagnose quick
 check boot 0 boot --json
 check support 0 support --json
 check support-errors 0 support --json --failed-services --boot-errors
+check support-export 0 support export --output "$output/support-bundle.json" --all
+check support-export-exists 1 support export --output "$output/support-bundle.json" --all
+check support-export-force 0 support export --output "$output/support-bundle.json" --all --force
+check support-export-stdout 0 support export --output - --all
 check filesystem 0,1,3 filesystem
 check integrity 0,1,3 integrity bash
 check kernel 0,1 kernel
 check candidates 0 cleanup --candidates
 check full 0,1,3 full --save
+check support-export-report 0 support export --output "$output/support-report-bundle.json"
 check config 0 config show --json
 check config-set 0 config set reports.max_reports 25
 check prune 0 reports --prune --dry-run --json
@@ -82,6 +87,16 @@ support = load("support")
 assert "last_diagnostics" in support
 assert "boot_errors" not in support
 assert "boot_errors" in load("support-errors")
+support_export = json.loads((out / "support-bundle.json").read_text())
+assert support_export["schema_version"] == 1
+assert support_export["kind"] == "systemcare.support_bundle"
+assert {"last_diagnostics", "failed_services", "boot_errors"} <= set(support_export["sections"])
+assert support_export["redaction"]["version"] == 1
+assert isinstance(support_export["redaction"]["replacements"], int)
+support_report = json.loads((out / "support-report-bundle.json").read_text())
+assert "latest_diagnostic_report" in support_report["sections"]
+support_export_stdout = load("support-export-stdout")
+assert support_export_stdout["kind"] == "systemcare.support_bundle"
 history = load("history")["reports"]
 assert len(history) == 1, history
 saved = history[0]["diagnostic_report"]
@@ -96,6 +111,10 @@ assert "=== Итоги ===" in (out / "saved-report.txt").read_text()
 PY
 
 pacman -Q >"$output/packages-after.txt"
-cmp "$output/packages-before.txt" "$output/packages-after.txt"
+python3 - "$output/packages-before.txt" "$output/packages-after.txt" <<'PY'
+import pathlib
+import sys
+assert pathlib.Path(sys.argv[1]).read_bytes() == pathlib.Path(sys.argv[2]).read_bytes()
+PY
 cat "$output/results.tsv"
 printf 'ARCH_CLI_SMOKE_PASS\n'

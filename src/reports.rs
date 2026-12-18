@@ -377,6 +377,18 @@ pub(crate) fn last_status() -> io::Result<Value> {
         "started_unix_ms": id.split_once('-').and_then(|(time, _)| time.parse::<u64>().ok())
     }))
 }
+pub(crate) fn latest_diagnostic_report() -> io::Result<Option<Value>> {
+    let dir = directory()?;
+    let Some(id) = ids(&dir)?.into_iter().next() else {
+        return Ok(None);
+    };
+    let data = read_metadata(&dir, &id)?;
+    let report = &data["diagnostic_report"];
+    if report.is_null() {
+        return Ok(None);
+    }
+    Ok(Some(json!({"id": id, "report": report})))
+}
 
 const PRUNE_USAGE: &str = "systemcare reports --prune [--dry-run] [--json]";
 

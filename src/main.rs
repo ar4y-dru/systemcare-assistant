@@ -7,6 +7,7 @@ mod kernel;
 mod privilege;
 mod profiles;
 mod progress;
+mod redaction;
 mod reports;
 mod result;
 mod schedule;
@@ -46,6 +47,7 @@ const HELP: &str = "SystemCareAssistant
   health [--record] [--json|--install]  состояние батареи и дисков, сравнение замеров
   boot [--json]    время загрузки, сбойные службы и ошибки
   support [--json] [--failed-services] [--boot-errors]  отчёт для поддержки
+  support export [--output PATH] [--all] [--force]  безопасный пакет для поддержки
   events [24|48|72]
   kernel           проверить обновления ядра
   cleanup          выбрать пакеты для очистки
