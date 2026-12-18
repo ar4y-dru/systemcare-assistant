@@ -100,6 +100,33 @@ systemcare diagnose storage --json --include-output
 `systemcare full --save`, также содержат структурированное поле
 `diagnostic_report` в `systemcare reports --history --json`.
 
+## Конфигурация и хранение истории
+
+Настройки хранятся в JSON-файле `$XDG_CONFIG_HOME/systemcare/config.json`
+(по умолчанию `~/.config/systemcare/config.json`) и доступны через CLI:
+
+```sh
+systemcare config show
+systemcare config set reports.retention_days 30
+systemcare config set reports.max_reports 100
+systemcare config set reports.auto_prune off
+systemcare config reset
+```
+
+По умолчанию сохраняется не более 200 отчётов, а отчёты старше 90 дней
+удаляются автоматически после сохранения нового полного отчёта. Значение `0`
+отключает соответствующее ограничение; `reports.auto_prune off` оставляет
+очистку только явной. Перед удалением можно посмотреть список:
+
+```sh
+systemcare reports --prune --dry-run
+systemcare reports --prune --dry-run --json
+systemcare reports --prune
+```
+
+Команда очистки обрабатывает только файлы отчётов, созданные SystemCareAssistant,
+и не затрагивает незавершённые `.partial`-файлы.
+
 ## Сборка и проверки
 
 Из корня проекта в PowerShell с Docker и Python 3 (архив сначала собираем отдельно

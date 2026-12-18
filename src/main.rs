@@ -1,5 +1,6 @@
 mod battery;
 mod cleanup;
+mod config;
 mod dashboard;
 mod diagnostics;
 mod kernel;
@@ -33,6 +34,8 @@ const HELP: &str = "SystemCareAssistant
   reports [ID]     список и просмотр отчётов
   reports --history [--json]
   reports --notifications [on|off|status]
+  reports --prune [--dry-run] [--json]  применить политику хранения
+  config show [--json] | path | set KEY VALUE | reset  пользовательские настройки
   diagnose [PROFILE] [--json] [--include-output]  структурированная диагностика
   schedule         управление фоновыми проверками
   integrity [PACKAGE]  проверка файлов пакетов
@@ -383,6 +386,7 @@ fn main() -> ExitCode {
             }
         }
         ["diagnose", rest @ ..] => return profiles::run(rest),
+        ["config", rest @ ..] => config::run(rest),
         ["schedule", "--run-if-due", id] => match schedule::run_if_due(id) {
             Ok(Some(code)) => return code,
             Ok(None) => Ok(()),
@@ -396,6 +400,7 @@ fn main() -> ExitCode {
         ["reports", "--history", "--json"] => reports::history(false, true),
         ["reports", "--notifications", args @ ..] => reports::notifications(args),
         ["reports", "--finish-cancelled", id] => reports::finish_cancelled(id),
+        ["reports", "--prune", rest @ ..] => reports::prune(rest),
         ["reports", id] => reports::show(id),
         ["integrity"] => return diagnostic_exit(diagnostics::integrity(None)),
         ["integrity", package] => return diagnostic_exit(diagnostics::integrity(Some(package))),
