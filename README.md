@@ -4,7 +4,7 @@
 SMART накопителей, оперативная память, целостность пакетов и события ядра.
 Проверки можно запускать по расписанию и сохранять в историю отчётов.
 
-- [Скачать сборку для Linux x86_64](https://github.com/ar4y-dru/systemcare-assistant/releases)
+- [Скачать сборки для Linux x86_64 и AArch64](https://github.com/ar4y-dru/systemcare-assistant/releases)
 - [Руководство пользователя (PDF)](SystemCareAssistant-UserGuide-RU.pdf)
 - [История изменений](CHANGELOG.md)
 - [Сообщить об ошибке или предложить улучшение](https://github.com/ar4y-dru/systemcare-assistant/issues/new/choose)
@@ -14,15 +14,16 @@ SMART накопителей, оперативная память, целост�
 Не прикладывайте пароли, ключи, серийные номера, IP-адреса и полные журналы диагностики.
 
 
-## Установка на Linux x86_64
+## Установка на Linux x86_64 и AArch64
 
-Скачайте установочный пакет для своего дистрибутива со страницы выпуска.
+Скачайте установочный пакет для своего дистрибутива и архитектуры со страницы
+выпуска.
 
-| Дистрибутив | Пакет |
-| --- | --- |
-| Debian, Ubuntu, Linux Mint | `.deb` |
-| Fedora, openSUSE | `.rpm` |
-| Arch Linux и совместимые системы | `.pkg.tar.zst` |
+| Дистрибутив | Пакет | Архитектуры пакета |
+| --- | --- | --- |
+| Debian, Ubuntu, Linux Mint | `.deb` | `amd64`, `arm64` |
+| Fedora, openSUSE | `.rpm` | `x86_64`, `aarch64` |
+| Arch Linux и совместимые системы | `.pkg.tar.zst` | `x86_64`, `aarch64` |
 
 Откройте скачанный файл в графическом установщике пакетов и нажмите
 «Установить». Если файл открылся как архив, щёлкните по нему правой кнопкой и
@@ -44,11 +45,14 @@ SMART накопителей, оперативная память, целост�
 
 ## Запуск из переносимого архива
 
-Архив `systemcare-linux-x86_64.zip` содержит исполняемый файл `systemcare` и `LICENSE`.
-Распакуйте архив в отдельную папку с сохранением Unix-прав (проверено с `bsdtar` на Arch):
+В выпуске публикуются архивы `systemcare-linux-x86_64.zip` для x86_64 и
+`systemcare-linux-aarch64.zip` для AArch64. Архив содержит исполняемый файл
+`systemcare` и `LICENSE`. Распакуйте подходящий архив в отдельную папку с
+сохранением Unix-прав (проверено с `bsdtar` на Arch):
 
 ```sh
-bsdtar -xf systemcare-linux-x86_64.zip
+archive="systemcare-linux-$(uname -m).zip"
+bsdtar -xf "$archive"
 ./systemcare --help
 ./systemcare gui
 ```
@@ -231,18 +235,24 @@ systemcare reports --prune
 docker build --platform linux/amd64 --target binary --output type=local,dest=target/staging .
 python scripts/package-linux-zip.py target/staging/systemcare target/staging/systemcare-linux-x86_64.zip --license LICENSE
 .\tests\matrix.ps1 -Output target/staging -ReuseBinary
+
+docker build --platform linux/arm64 --target binary --output type=local,dest=target/staging-aarch64 .
+python scripts/package-linux-zip.py target/staging-aarch64/systemcare target/staging-aarch64/systemcare-linux-aarch64.zip --license LICENSE
 ```
 
-CI выполняет `cargo fmt --check`, `cargo test --locked`, Clippy, ShellCheck,
-проверки Python и метаданных пакетов. CLI-матрица запускает бинарник на Arch,
-Debian, Ubuntu, Fedora, openSUSE и Alpine. Скрипт упаковки сохраняет права `0755`
-и создаёт одинаковый ZIP при повторной упаковке того же бинарника в той же среде.
+На GitHub Actions проверки выполняются для обычной и Wayland-конфигурации:
+`cargo fmt --check`, `cargo test --locked`, Clippy, ShellCheck, проверки Python и
+метаданных пакетов. CLI-матрица запускает бинарник на Debian, Ubuntu, Fedora,
+openSUSE и Alpine, а для x86_64 дополнительно на Arch Linux. AArch64 собирается
+на нативном ARM64 runner. Скрипт упаковки сохраняет права `0755` и создаёт
+одинаковый ZIP при повторной упаковке того же бинарника в той же среде.
 
 Установочные пакеты используют отдельный релизный бинарник с включённым GTK4
 Wayland-интерфейсом. Версия берётся из `Cargo.toml`.
 
 ```powershell
-docker build --platform linux/amd64 --target packages --output type=local,dest=target/packages .
+docker build --platform linux/amd64 --target packages --output type=local,dest=target/packages
+docker build --platform linux/arm64 --target packages --output type=local,dest=target/packages-aarch64
 ```
 
 Для регрессии интерфейса на Linux используйте изолированный Xvfb с Xauthority.

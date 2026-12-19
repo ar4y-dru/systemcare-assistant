@@ -2,7 +2,7 @@ pkgname=systemcare
 pkgver=$(sed -n 's/^version = "\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)"$/\1/p' /Cargo.toml)
 pkgrel=1
 pkgdesc='SystemCareAssistant Linux diagnostics'
-arch=('x86_64')
+arch=('x86_64' 'aarch64')
 url='https://github.com/ar4y-dru/systemcare-assistant'
 depends=('tk' 'hicolor-icon-theme' 'gtk4')
 license=('MIT')

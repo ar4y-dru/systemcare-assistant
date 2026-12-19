@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Package the x86-64 Linux release with executable Unix permissions."""
+"""Package a Linux release executable with Unix permissions."""
 
 import argparse
 import stat
@@ -13,8 +13,11 @@ def package(binary: Path, output: Path, license_file: Path | None = None) -> Non
         raise ValueError("the ELF input and ZIP output must be different files")
     data = binary.read_bytes()
     license_data = license_file.read_bytes() if license_file is not None else None
-    if len(data) < 64 or data[:7] != b"\x7fELF\x02\x01\x01" or data[18:20] != b"\x3e\x00":
-        raise ValueError(f"expected a little-endian x86-64 ELF: {binary}")
+    machines = {0x003E: "x86-64", 0x00B7: "AArch64"}
+    if len(data) < 64 or data[:7] != b"\x7fELF\x02\x01\x01":
+        raise ValueError(f"expected a 64-bit little-endian ELF: {binary}")
+    if int.from_bytes(data[18:20], "little") not in machines:
+        raise ValueError(f"expected an x86-64 or AArch64 ELF: {binary}")
 
     entry = ZipInfo("systemcare", date_time=(1980, 1, 1, 0, 0, 0))
     entry.create_system = 3  # Unix
@@ -44,7 +47,7 @@ def package(binary: Path, output: Path, license_file: Path | None = None) -> Non
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("binary", type=Path, help="compiled Linux x86-64 ELF")
+    parser.add_argument("binary", type=Path, help="compiled Linux x86-64 or AArch64 ELF")
     parser.add_argument("output", type=Path, help="destination ZIP file")
     parser.add_argument("--license", dest="license_file", type=Path, help="optional LICENSE file")
     args = parser.parse_args()
