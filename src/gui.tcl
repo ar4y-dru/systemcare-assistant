@@ -397,6 +397,12 @@ set advancedChecks {
     health {История замеров батареи и дисков} {health --record}
     boot {Загрузка и системные службы} boot
 }
+set diagnoseProfiles {
+    quick {Быстрая диагностика}
+    storage {Накопители и файловые системы}
+    boot {Загрузка и ядро}
+    full {Полная диагностика}
+}
 set controls {}
 foreach {id caption argspec} $basicChecks {
     set style Nav.TButton
@@ -526,6 +532,7 @@ proc buildCompactMenu {} {
     $menu add cascade -label "Обслуживание" -menu $menu.maintenance
     $menu add cascade -label "Журнал" -menu $menu.journal
     foreach {caption command} {
+        {Структурированная диагностика} openDiagnose
         {Проверка структуры файловой системы} openScrub
         {Очистка пакетов} openCleanup
         {Расписание фоновых проверок} openSchedule
@@ -617,6 +624,9 @@ proc applyJournalFilter {} {
 proc journalOperationTitle {arguments mode output} {
     if {$mode eq "install"} {return "Установка зависимости"}
     set operation [lindex $arguments 0]
+    if {$operation eq "diagnose"} {
+        return "Структурированная диагностика: [diagnoseProfileLabel [lindex $arguments 1]]"
+    }
     if {$operation eq "smart"} {
         set devices {}
         foreach line [split $output "\n"] {
@@ -694,6 +704,27 @@ proc journalSummary {arguments output exitStatus mode} {
     set operation [lindex $arguments 0]
     set lines [journalUsefulLines $output]
     switch -- $operation {
+        diagnose {
+            set result "Диагностика завершена."
+            set counts ""
+            set findings {}
+            foreach raw [split $output "\n"] {
+                set line [string trim $raw]
+                if {[regexp {^Итог диагностики: (.+)$} $line -> value]} {
+                    set result "Итог: $value"
+                }
+                if {[string match "Проверок:*" $line]} {set counts $line}
+                if {[regexp {^\[([^]]+)\] (.+)$} $line -> code message]} {
+                    set detail [string trim $message]
+                    if {$detail ne "" && [llength $findings] < 3} {
+                        lappend findings "$code: $detail"
+                    }
+                }
+            }
+            if {$counts ne ""} {append result "\n$counts"}
+            if {[llength $findings]} {append result "\nЗамечания:\n[join $findings "\n"]"}
+            return $result
+        }
         smart {return [journalSmartSummary $output]}
         full {
             set index [lsearch -exact $lines "=== Итоги ==="]
@@ -749,6 +780,11 @@ proc journalSummary {arguments output exitStatus mode} {
 
 proc journalSeverity {output exitStatus mode} {
     if {$mode eq "cancel"} {return warning}
+    if {[string first "Итог диагностики:" $output] >= 0} {
+        if {$exitStatus == 0} {return ok}
+        if {$exitStatus in {1 3}} {return warning}
+        return error
+    }
     if {$exitStatus == 3} {return warning}
     if {$exitStatus != 0} {return error}
     set cleanPattern {не найдено|не обнаружено|отклонений нет|замечаний нет}
@@ -986,6 +1022,11 @@ proc openChecks {} {
         checkListRow $id $caption [list launch $command] $primary
         pack .checks.row_$id -in .checks.list -fill x
     }
+    checkListRow diagnose "Структурированная диагностика" {
+        destroy .checks
+        openDiagnose
+    } 0
+    pack .checks.row_diagnose -in .checks.list -fill x
     checkListRow scrub "Проверка структуры файловой системы" {
         destroy .checks
         openScrub
@@ -1008,6 +1049,44 @@ proc openChecks {} {
     pack .checks.row_support -in .checks.list -fill x
     ttk::button .checks.close -style JournalTool.TButton -text "Закрыть" -command {destroy .checks}
     pack .checks.close -anchor e -padx 20 -pady {0 14}
+}
+
+proc diagnoseProfileLabel {profile} {
+    global diagnoseProfiles
+    foreach {id label} $diagnoseProfiles {
+        if {$id eq $profile} {return $label}
+    }
+    return "Диагностика"
+}
+
+proc openDiagnose {} {
+    global diagnoseProfiles
+    if {[winfo exists .diagnose]} {raise .diagnose; return}
+    toplevel .diagnose
+    wm title .diagnose "Структурированная диагностика"
+    wm transient .diagnose .
+    .diagnose configure -background "#eef3f9"
+    wm resizable .diagnose 0 0
+    label .diagnose.title -text "Выберите профиль диагностики" -font SectionFont \
+        -anchor w -background "#eef3f9" -foreground "#152d46"
+    pack .diagnose.title -fill x -padx 22 -pady {16 8}
+    label .diagnose.summary -text "Отчёт покажет состояние выбранных подсистем, замечания и рекомендации. Полная диагностика может запросить права администратора." \
+        -anchor w -justify left -wraplength 390 -background "#eef3f9" -foreground "#425971"
+    pack .diagnose.summary -fill x -padx 22 -pady {0 10}
+    set labels {}
+    foreach {id label} $diagnoseProfiles {lappend labels $label}
+    ttk::combobox .diagnose.profile -state readonly -values $labels -width 42
+    .diagnose.profile current 0
+    pack .diagnose.profile -fill x -padx 22 -pady {0 12}
+    ttk::button .diagnose.start -style Primary.TButton -text "Запустить диагностику" -command {
+        set ids {}
+        foreach {id label} $::diagnoseProfiles {lappend ids $id}
+        set profile [lindex $ids [.diagnose.profile current]]
+        destroy .diagnose
+        launch [list diagnose $profile]
+    }
+    ttk::button .diagnose.close -style Quiet.TButton -text "Закрыть" -command {destroy .diagnose}
+    pack .diagnose.close .diagnose.start -side right -padx {0 10} -pady {0 16}
 }
 
 proc openScrub {} {
@@ -1671,19 +1750,29 @@ proc readReport {channel mode arguments} {
         }
     } else {
         renderJournalEntry $operationArguments $output $exitStatus $failed $operationMode
+        set diagnosticResult [expr {$operationMode eq "check" && [lindex $operationArguments 0] eq "diagnose"}]
+        set diagnosticExpected [expr {$diagnosticResult && $exitStatus in {1 3}}]
         if {$failed} {
-            if {[hasPrivilegeIssue $output]} {
+            if {$diagnosticExpected && $exitStatus == 1} {
+                set status "Диагностика завершена с замечаниями."
+            } elseif {$diagnosticExpected} {
+                set status "Диагностика выполнена частично."
+            } elseif {[hasPrivilegeIssue $output]} {
                 set status "Нужны права администратора. Подробности в журнале."
             } else {
                 set status "Проверка завершилась с замечаниями. Подробности в журнале."
             }
             if {$dependency ne ""} {offerDependency $dependency $operationArguments}
         } else {
-            set status "Готово"
+            set status [expr {$diagnosticResult ? "Диагностика завершена." : "Готово"}]
             if {$dependency ne ""} {offerDependency $dependency $operationArguments}
         }
         if {$failed} {
-            if {[hasPrivilegeIssue $output]} {
+            if {$diagnosticExpected && $exitStatus == 1} {
+                failProgress "Диагностика завершена с замечаниями"
+            } elseif {$diagnosticExpected} {
+                abortProgress "Диагностика выполнена частично"
+            } elseif {[hasPrivilegeIssue $output]} {
                 failProgress "Требуются права администратора"
             } else {
                 failProgress "Проверка завершена с замечаниями"
