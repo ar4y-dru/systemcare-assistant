@@ -27,19 +27,23 @@ jobs:
         with:
           components: clippy, rustfmt
 
+      - name: Install quality and Wayland build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends             libgtk-4-dev pkg-config shellcheck
+
       - name: Check Rust formatting
         run: cargo fmt --all -- --check
 
       - name: Run Rust tests
-        run: cargo test --locked
+        run: |
+          cargo test --locked
+          cargo test --locked --features wayland
 
       - name: Run Clippy
-        run: cargo clippy --locked --all-targets -- -D warnings
-
-      - name: Install ShellCheck
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends shellcheck
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo clippy --locked --all-targets --features wayland -- -D warnings
 
       - name: ShellCheck shell scripts
         run: |
@@ -59,7 +63,17 @@ jobs:
 
   build:
     needs: quality
-    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            platform: linux/amd64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
     outputs:
       version: ${{ steps.version.outputs.value }}
     steps:
@@ -93,15 +107,15 @@ jobs:
             exit 1
           }
 
-      - name: Test and build portable Linux x86_64 binary
+      - name: Test and build portable Linux ${{ matrix.arch }} binary
         run: |
           docker build \
-            --platform linux/amd64 \
+            --platform ${{ matrix.platform }} \
             --target binary \
             --output type=local,dest=target/staging \
             .
 
-      - name: Run six-distro CLI smoke matrix
+      - name: Run distribution CLI smoke matrix
         run: |
           set -euo pipefail
           binary="$PWD/target/staging/systemcare"
@@ -111,42 +125,47 @@ jobs:
             ubuntu:24.04
             fedora:43
             opensuse/leap:15.6
-            archlinux:base
             alpine:3.23
           )
+          if [ "${{ matrix.arch }}" = "x86_64" ]; then
+            images+=(archlinux:base)
+          fi
           for image in "${images[@]}"; do
-            echo "::group::Testing $image"
+            echo "::group::Testing $image on ${{ matrix.arch }}"
             docker run --rm --network none --user 65534:65534 \
+              --platform ${{ matrix.platform }} \
               --mount "type=bind,source=$binary,target=/systemcare,readonly" \
               --mount "type=bind,source=$PWD/tests/matrix-smoke.sh,target=/matrix-smoke.sh,readonly" \
               --entrypoint /bin/sh "$image" /matrix-smoke.sh
             echo "::endgroup::"
           done
 
-      - name: Build Wayland-enabled installers
+      - name: Build Wayland-enabled ${{ matrix.arch }} installers
         run: |
           docker build \
-            --platform linux/amd64 \
+            --platform ${{ matrix.platform }} \
             --target packages \
             --output type=local,dest=target/release \
             .
 
-      - name: Package release archive and checksums
+      - name: Package ${{ matrix.arch }} release archive and checksums
         run: |
           cp LICENSE target/release/LICENSE
           python3 scripts/package-linux-zip.py \
             target/staging/systemcare \
-            target/release/systemcare-linux-x86_64.zip \
+            target/release/systemcare-linux-${{ matrix.arch }}.zip \
             --license LICENSE
           cd target/release
-          sha256sum systemcare-linux-x86_64.zip > SHA256SUMS.txt
-          sha256sum *.deb *.rpm *.pkg.tar.zst > SHA256SUMS-packages.txt
-          sha256sum -c SHA256SUMS.txt
-          sha256sum -c SHA256SUMS-packages.txt
+          sha256sum "systemcare-linux-${{ matrix.arch }}.zip" \
+            > "SHA256SUMS-linux-${{ matrix.arch }}.txt"
+          sha256sum *.deb *.rpm *.pkg.tar.zst \
+            > "SHA256SUMS-packages-${{ matrix.arch }}.txt"
+          sha256sum -c "SHA256SUMS-linux-${{ matrix.arch }}.txt"
+          sha256sum -c "SHA256SUMS-packages-${{ matrix.arch }}.txt"
 
       - uses: actions/upload-artifact@v4
         with:
-          name: systemcare-linux-x86_64-release
+          name: systemcare-linux-${{ matrix.arch }}-release
           path: target/release/
           if-no-files-found: error
 
@@ -159,10 +178,19 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: systemcare-linux-x86_64-release
+          pattern: systemcare-linux-*-release
           path: dist
+          merge-multiple: true
 
-      - name: Publish GitHub Release with all packages
+      - name: Build combined checksum manifests
+        run: |
+          cd dist
+          sha256sum *.zip > SHA256SUMS.txt
+          sha256sum *.deb *.rpm *.pkg.tar.zst > SHA256SUMS-packages.txt
+          sha256sum -c SHA256SUMS.txt
+          sha256sum -c SHA256SUMS-packages.txt
+
+      - name: Publish GitHub Release with all architectures
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}

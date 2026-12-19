@@ -4,7 +4,7 @@ Release: 1
 Summary: SystemCareAssistant Linux diagnostics
 License: MIT
 URL: https://github.com/ar4y-dru/systemcare-assistant
-BuildArch: x86_64
+BuildArch: %{_target_cpu}
 Requires: tk, hicolor-icon-theme, gtk4
 AutoReqProv: no
 
