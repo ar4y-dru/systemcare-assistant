@@ -81,6 +81,7 @@ require("ubuntu-24.04-arm" in workflow, "release workflow has no native AArch64 
 require("--platform ${{ matrix.platform }}" in workflow, "release workflow does not use the matrix platform")
 require("systemcare-linux-${{ matrix.arch }}.zip" in workflow, "release archive names are not architecture-specific")
 require("merge-multiple: true" in workflow, "release job does not combine architecture artifacts")
+require("  build:\n    needs: build-architectures" in workflow, "workflow lacks an aggregate build check")
 
 schema = text("schemas/diagnostic-report-v1.schema.json")
 require("diagnostic-report-v1.schema.json" in schema, "diagnostic schema identifier is missing")

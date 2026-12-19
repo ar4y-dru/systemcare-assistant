@@ -61,7 +61,7 @@ jobs:
           python3 -m json.tool schemas/diagnostic-report-v1.schema.json >/dev/null
           python3 -m json.tool schemas/health-trends-v1.schema.json >/dev/null
 
-  build:
+  build-architectures:
     needs: quality
     strategy:
       fail-fast: false
@@ -169,6 +169,14 @@ jobs:
           path: target/release/
           if-no-files-found: error
 
+  build:
+    needs: build-architectures
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ needs.build-architectures.outputs.version }}
+    steps:
+      - name: Confirm all architecture builds passed
+        run: echo "x86_64 and AArch64 builds passed"
   release:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: build
