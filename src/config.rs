@@ -12,6 +12,12 @@ const DEFAULT_MAX_REPORTS: usize = 200;
 const MAX_CONFIG_BYTES: u64 = 64 * 1024;
 const MAX_RETENTION_DAYS: u32 = 3650;
 const MAX_REPORTS: usize = 10_000;
+const DEFAULT_BATTERY_HEALTH_PERCENT: u32 = 80;
+const DEFAULT_BATTERY_CYCLE_COUNT: u64 = 1000;
+const DEFAULT_DISK_WEAR_PERCENT: u32 = 80;
+const DEFAULT_DISK_TEMPERATURE_C: u32 = 70;
+const DEFAULT_MEDIA_ERRORS: u64 = 1;
+const DEFAULT_SECTOR_ERRORS: u64 = 1;
 
 fn default_schema_version() -> u32 {
     SCHEMA_VERSION
@@ -24,6 +30,8 @@ pub struct Config {
     pub schema_version: u32,
     #[serde(default)]
     pub reports: ReportsConfig,
+    #[serde(default)]
+    pub health: HealthConfig,
 }
 
 impl Default for Config {
@@ -31,6 +39,7 @@ impl Default for Config {
         Self {
             schema_version: SCHEMA_VERSION,
             reports: ReportsConfig::default(),
+            health: HealthConfig::default(),
         }
     }
 }
@@ -49,6 +58,30 @@ impl Default for ReportsConfig {
             retention_days: DEFAULT_RETENTION_DAYS,
             max_reports: DEFAULT_MAX_REPORTS,
             auto_prune: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct HealthConfig {
+    pub battery_health_percent: u32,
+    pub battery_cycle_count: u64,
+    pub disk_wear_percent: u32,
+    pub disk_temperature_c: u32,
+    pub media_errors: u64,
+    pub sector_errors: u64,
+}
+
+impl Default for HealthConfig {
+    fn default() -> Self {
+        Self {
+            battery_health_percent: DEFAULT_BATTERY_HEALTH_PERCENT,
+            battery_cycle_count: DEFAULT_BATTERY_CYCLE_COUNT,
+            disk_wear_percent: DEFAULT_DISK_WEAR_PERCENT,
+            disk_temperature_c: DEFAULT_DISK_TEMPERATURE_C,
+            media_errors: DEFAULT_MEDIA_ERRORS,
+            sector_errors: DEFAULT_SECTOR_ERRORS,
         }
     }
 }
@@ -78,6 +111,24 @@ impl Config {
                 format!(
                     "reports.max_reports должен быть от 0 до {MAX_REPORTS}; 0 отключает ограничение."
                 ),
+            ));
+        }
+        if self.health.battery_health_percent > 100 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "health.battery_health_percent должен быть от 0 до 100; 0 отключает порог.",
+            ));
+        }
+        if self.health.disk_wear_percent > 100 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "health.disk_wear_percent должен быть от 0 до 100; 0 отключает порог.",
+            ));
+        }
+        if self.health.disk_temperature_c > 150 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "health.disk_temperature_c должен быть от 0 до 150; 0 отключает порог.",
             ));
         }
         Ok(())
@@ -191,10 +242,58 @@ fn set_value(config: &mut Config, key: &str, value: &str) -> io::Result<String> 
             })?;
         }
         "reports.auto_prune" => config.reports.auto_prune = parse_bool(value)?,
+        "health.battery_health_percent" => {
+            config.health.battery_health_percent = value.parse().map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "health.battery_health_percent должен быть целым числом.",
+                )
+            })?
+        }
+        "health.battery_cycle_count" => {
+            config.health.battery_cycle_count = value.parse().map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "health.battery_cycle_count должен быть целым числом.",
+                )
+            })?
+        }
+        "health.disk_wear_percent" => {
+            config.health.disk_wear_percent = value.parse().map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "health.disk_wear_percent должен быть целым числом.",
+                )
+            })?
+        }
+        "health.disk_temperature_c" => {
+            config.health.disk_temperature_c = value.parse().map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "health.disk_temperature_c должен быть целым числом.",
+                )
+            })?
+        }
+        "health.media_errors" => {
+            config.health.media_errors = value.parse().map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "health.media_errors должен быть целым числом.",
+                )
+            })?
+        }
+        "health.sector_errors" => {
+            config.health.sector_errors = value.parse().map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "health.sector_errors должен быть целым числом.",
+                )
+            })?
+        }
         _ => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "Неизвестный ключ. Доступны: reports.retention_days, reports.max_reports, reports.auto_prune.",
+                "Неизвестный ключ. Доступны: reports.* и health.*.",
             ))
         }
     }
@@ -205,6 +304,28 @@ fn set_value(config: &mut Config, key: &str, value: &str) -> io::Result<String> 
         }
         "reports.max_reports" => format!("reports.max_reports = {}", config.reports.max_reports),
         "reports.auto_prune" => format!("reports.auto_prune = {}", config.reports.auto_prune),
+        "health.battery_health_percent" => format!(
+            "health.battery_health_percent = {}",
+            config.health.battery_health_percent
+        ),
+        "health.battery_cycle_count" => format!(
+            "health.battery_cycle_count = {}",
+            config.health.battery_cycle_count
+        ),
+        "health.disk_wear_percent" => format!(
+            "health.disk_wear_percent = {}",
+            config.health.disk_wear_percent
+        ),
+        "health.disk_temperature_c" => format!(
+            "health.disk_temperature_c = {}",
+            config.health.disk_temperature_c
+        ),
+        "health.media_errors" => {
+            format!("health.media_errors = {}", config.health.media_errors)
+        }
+        "health.sector_errors" => {
+            format!("health.sector_errors = {}", config.health.sector_errors)
+        }
         _ => unreachable!(),
     })
 }
@@ -219,6 +340,7 @@ fn show(json: bool) -> io::Result<()> {
             "schema_version": config.schema_version,
             "path": path,
             "reports": config.reports,
+            "health": config.health,
         }));
     }
     println!("Файл конфигурации: {}", path.display());
@@ -245,6 +367,28 @@ fn show(json: bool) -> io::Result<()> {
         } else {
             "выключена"
         }
+    );
+    println!("Пороги health-уведомлений:");
+    println!(
+        "  здоровье батареи ниже: {}%",
+        config.health.battery_health_percent
+    );
+    println!(
+        "  циклов зарядки не менее: {}",
+        config.health.battery_cycle_count
+    );
+    println!(
+        "  износ накопителя не менее: {}%",
+        config.health.disk_wear_percent
+    );
+    println!(
+        "  температура накопителя не менее: {} °C",
+        config.health.disk_temperature_c
+    );
+    println!("  ошибок носителя не менее: {}", config.health.media_errors);
+    println!(
+        "  ошибок секторов не менее: {}",
+        config.health.sector_errors
     );
     Ok(())
 }
@@ -295,6 +439,7 @@ mod tests {
         assert_eq!(config.reports.retention_days, 30);
         assert_eq!(config.reports.max_reports, DEFAULT_MAX_REPORTS);
         assert!(config.reports.auto_prune);
+        assert_eq!(config.health, HealthConfig::default());
         config.validate().unwrap();
     }
 
@@ -322,6 +467,23 @@ mod tests {
             "reports.auto_prune = false"
         );
         assert!(!config.reports.auto_prune);
+        assert_eq!(
+            set_value(&mut config, "health.battery_health_percent", "75").unwrap(),
+            "health.battery_health_percent = 75"
+        );
+        assert_eq!(
+            set_value(&mut config, "health.battery_cycle_count", "800").unwrap(),
+            "health.battery_cycle_count = 800"
+        );
+        assert_eq!(
+            set_value(&mut config, "health.disk_temperature_c", "0").unwrap(),
+            "health.disk_temperature_c = 0"
+        );
+        assert_eq!(config.health.battery_health_percent, 75);
+        assert_eq!(config.health.battery_cycle_count, 800);
+        assert!(set_value(&mut config, "health.battery_health_percent", "101").is_err());
+        assert!(set_value(&mut config, "health.disk_wear_percent", "101").is_err());
+        assert!(set_value(&mut config, "health.disk_temperature_c", "151").is_err());
         assert!(set_value(&mut config, "reports.retention_days", "99999").is_err());
         assert!(set_value(&mut config, "unknown", "1").is_err());
     }

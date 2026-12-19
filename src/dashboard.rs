@@ -1,6 +1,7 @@
+use crate::config::HealthConfig;
 use crate::{release_value, reports, system_tool, write_json};
 use serde_json::{json, Map, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
@@ -8,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const HEALTH_USAGE: &str = "systemcare health [--record] [--json] [--install]";
+const HEALTH_USAGE: &str = "systemcare health [--record [--scheduled]] [--json] [--install]";
 const TRENDS_USAGE: &str = "systemcare trends [--limit N] [--json]";
 const SUPPORT_USAGE: &str = "systemcare support [--json] [--boot-errors] [--failed-services]\nsystemcare support export [--output PATH] [--all] [--failed-services] [--boot-errors] [--force]";
 const SUPPORT_EXPORT_USAGE: &str = "systemcare support export [--output PATH] [--all] [--failed-services] [--boot-errors] [--force]";
@@ -624,6 +625,204 @@ fn integer_json(value: i128) -> Value {
         .unwrap_or(Value::Null)
 }
 
+struct HealthAlert {
+    signature: String,
+    value: Value,
+}
+
+fn health_alert(
+    device: &Value,
+    code: &str,
+    severity: &str,
+    metric: &str,
+    value: i128,
+    threshold: i128,
+    message: String,
+) -> HealthAlert {
+    let kind = device["kind"].as_str().unwrap_or("unknown");
+    let name = device["name"].as_str().unwrap_or("");
+    let identity = device.get("identity").unwrap_or(&Value::Null).to_string();
+    HealthAlert {
+        signature: format!("{kind}\0{name}\0{identity}\0{code}\0{threshold}"),
+        value: json!({
+            "code": code,
+            "severity": severity,
+            "device_kind": kind,
+            "device_name": name,
+            "metric": metric,
+            "value": integer_json(value),
+            "threshold": integer_json(threshold),
+            "message": message,
+        }),
+    }
+}
+
+fn metric_value(metrics: &Map<String, Value>, key: &str) -> Option<i128> {
+    metrics.get(key).and_then(number_as_i128)
+}
+
+fn health_alerts(devices: &[Value], thresholds: &HealthConfig) -> Vec<HealthAlert> {
+    let mut alerts = Vec::new();
+    for device in devices {
+        let Some(kind) = device["kind"].as_str() else {
+            continue;
+        };
+        let Some(name) = device["name"].as_str() else {
+            continue;
+        };
+        let Some(metrics) = device["metrics"].as_object() else {
+            continue;
+        };
+
+        if kind == "battery" {
+            if thresholds.battery_health_percent > 0 {
+                let threshold = i128::from(thresholds.battery_health_percent);
+                if let Some(value) =
+                    metric_value(metrics, "health_percent").filter(|value| *value < threshold)
+                {
+                    alerts.push(health_alert(
+                        device,
+                        "battery.health_low",
+                        "warning",
+                        "health_percent",
+                        value,
+                        threshold,
+                        format!(
+                            "Батарея {name}: остаточная ёмкость {value}% ниже порога {threshold}%."
+                        ),
+                    ));
+                }
+            }
+            if thresholds.battery_cycle_count > 0 {
+                let threshold = i128::from(thresholds.battery_cycle_count);
+                if let Some(value) =
+                    metric_value(metrics, "cycle_count").filter(|value| *value >= threshold)
+                {
+                    alerts.push(health_alert(
+                        device,
+                        "battery.cycles_high",
+                        "warning",
+                        "cycle_count",
+                        value,
+                        threshold,
+                        format!("Батарея {name}: циклов зарядки {value} (порог {threshold})."),
+                    ));
+                }
+            }
+        } else if kind == "disk" {
+            if thresholds.disk_wear_percent > 0 {
+                let threshold = i128::from(thresholds.disk_wear_percent);
+                if let Some(value) =
+                    metric_value(metrics, "percentage_used").filter(|value| *value >= threshold)
+                {
+                    alerts.push(health_alert(
+                        device,
+                        "disk.wear_high",
+                        "warning",
+                        "percentage_used",
+                        value,
+                        threshold,
+                        format!(
+                            "Накопитель {name}: ресурс использован на {value}% (порог {threshold}%)."
+                        ),
+                    ));
+                }
+            }
+            if thresholds.disk_temperature_c > 0 {
+                let threshold = i128::from(thresholds.disk_temperature_c);
+                if let Some(value) =
+                    metric_value(metrics, "temperature_c").filter(|value| *value >= threshold)
+                {
+                    alerts.push(health_alert(
+                        device,
+                        "disk.temperature_high",
+                        "warning",
+                        "temperature_c",
+                        value,
+                        threshold,
+                        format!(
+                            "Накопитель {name}: температура {value} °C (порог {threshold} °C)."
+                        ),
+                    ));
+                }
+            }
+            if thresholds.media_errors > 0 {
+                let threshold = i128::from(thresholds.media_errors);
+                if let Some(value) =
+                    metric_value(metrics, "media_errors").filter(|value| *value >= threshold)
+                {
+                    alerts.push(health_alert(
+                        device,
+                        "disk.media_errors",
+                        "error",
+                        "media_errors",
+                        value,
+                        threshold,
+                        format!("Накопитель {name}: ошибок носителя {value} (порог {threshold})."),
+                    ));
+                }
+            }
+            if thresholds.sector_errors > 0 {
+                let threshold = i128::from(thresholds.sector_errors);
+                for (metric, code) in [
+                    ("reallocated_sectors", "disk.reallocated_sectors"),
+                    ("pending_sectors", "disk.pending_sectors"),
+                    ("offline_uncorrectable", "disk.offline_uncorrectable"),
+                ] {
+                    if let Some(value) =
+                        metric_value(metrics, metric).filter(|value| *value >= threshold)
+                    {
+                        alerts.push(health_alert(
+                            device,
+                            code,
+                            "error",
+                            metric,
+                            value,
+                            threshold,
+                            format!(
+                                "Накопитель {name}: {} — {value} (порог {threshold}).",
+                                metric_label(metric)
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    alerts
+}
+
+fn new_health_alerts<'a>(
+    alerts: &'a [HealthAlert],
+    previous_sample: Option<&Value>,
+    thresholds: &HealthConfig,
+) -> Vec<&'a HealthAlert> {
+    let previous = previous_sample
+        .and_then(|sample| sample["alert_signatures"].as_array())
+        .map(|signatures| {
+            signatures
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect::<BTreeSet<_>>()
+        })
+        .unwrap_or_else(|| {
+            previous_sample
+                .and_then(|sample| sample["devices"].as_array())
+                .map(|devices| {
+                    health_alerts(devices, thresholds)
+                        .into_iter()
+                        .map(|alert| alert.signature)
+                        .collect()
+                })
+                .unwrap_or_default()
+        });
+    alerts
+        .iter()
+        .filter(|alert| !previous.contains(&alert.signature))
+        .collect()
+}
+
 struct DeviceSeries {
     kind: String,
     name: String,
@@ -867,12 +1066,15 @@ pub fn trends(args: &[&str]) -> io::Result<()> {
 }
 
 pub fn health(args: &[&str]) -> io::Result<()> {
+    let record = args.contains(&"--record");
+    let scheduled = args.contains(&"--scheduled");
     let install = args.contains(&"--install");
     let json_format = args.contains(&"--json");
     if args
         .iter()
-        .any(|arg| !matches!(*arg, "--record" | "--json" | "--install"))
+        .any(|arg| !matches!(*arg, "--record" | "--scheduled" | "--json" | "--install"))
         || install && json_format
+        || scheduled && !record
     {
         return Err(io::Error::other(HEALTH_USAGE));
     }
@@ -889,11 +1091,7 @@ pub fn health(args: &[&str]) -> io::Result<()> {
             Vec::new()
         }
     };
-    let operation = if args.contains(&"--record") {
-        "health --record"
-    } else {
-        "health"
-    };
+    let operation = if record { "health --record" } else { "health" };
     if !json_format && system_tool("smartctl").is_none() {
         crate::dependency("smartctl", "smartmontools", operation, install)?;
     }
@@ -909,11 +1107,27 @@ pub fn health(args: &[&str]) -> io::Result<()> {
     devices.sort_unstable_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
     let dir = reports::state_directory()?.join("health");
     let prior = previous_samples(&dir, 120)?;
+    let thresholds = crate::config::load()?.health;
+    let alerts = health_alerts(&devices, &thresholds);
+    let previous_sample = prior.iter().find(|sample| {
+        sample["devices"]
+            .as_array()
+            .is_some_and(|devices| !devices.is_empty())
+    });
+    let new_alerts = new_health_alerts(&alerts, previous_sample, &thresholds);
+    let alert_values = alerts
+        .iter()
+        .map(|alert| alert.value.clone())
+        .collect::<Vec<_>>();
+    let new_alert_values = new_alerts
+        .iter()
+        .map(|alert| alert.value.clone())
+        .collect::<Vec<_>>();
     let time = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(io::Error::other)?
         .as_millis() as u64;
-    let recorded = args.contains(&"--record") && !devices.is_empty();
+    let recorded = record && !devices.is_empty();
     if recorded {
         DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
         let name = format!("{time}-{}", std::process::id());
@@ -924,9 +1138,17 @@ pub fn health(args: &[&str]) -> io::Result<()> {
             .mode(0o600)
             .open(&partial)?;
         let result = (|| -> io::Result<()> {
+            let alert_signatures = alerts
+                .iter()
+                .map(|alert| alert.signature.as_str())
+                .collect::<Vec<_>>();
             serde_json::to_writer(
                 &mut file,
-                &json!({"recorded_unix_ms": time, "devices": devices}),
+                &json!({
+                    "recorded_unix_ms": time,
+                    "devices": devices,
+                    "alert_signatures": alert_signatures,
+                }),
             )?;
             file.flush()?;
             file.sync_all()?;
@@ -936,6 +1158,23 @@ pub fn health(args: &[&str]) -> io::Result<()> {
         result?;
         cleanup?;
     }
+    if scheduled
+        && !new_alert_values.is_empty()
+        && reports::notifications_enabled().unwrap_or(false)
+    {
+        let mut lines = new_alert_values
+            .iter()
+            .take(5)
+            .filter_map(|alert| alert["message"].as_str().map(str::to_owned))
+            .collect::<Vec<_>>();
+        if new_alert_values.len() > lines.len() {
+            lines.push(format!(
+                "Ещё предупреждений: {}.",
+                new_alert_values.len() - lines.len()
+            ));
+        }
+        let _ = reports::notify("Состояние оборудования SystemCare", &lines.join("\n"));
+    }
     for device in &mut devices {
         device["changes"] = changes(device, &prior);
         if let Some(data) = device.as_object_mut() {
@@ -944,7 +1183,7 @@ pub fn health(args: &[&str]) -> io::Result<()> {
     }
     if json_format {
         return write_json(
-            &json!({"schema_version": 1, "recorded": recorded, "measured_unix_ms": time, "devices": devices, "unavailable": unavailable}),
+            &json!({"schema_version": 1, "recorded": recorded, "measured_unix_ms": time, "devices": devices, "alerts": alert_values, "new_alerts": new_alert_values, "unavailable": unavailable}),
         );
     }
     for device in &devices {
@@ -959,6 +1198,12 @@ pub fn health(args: &[&str]) -> io::Result<()> {
                     });
                 println!("{label}: {value}{delta}");
             }
+        }
+    }
+    if !alert_values.is_empty() {
+        println!("\nПороговые предупреждения:");
+        for alert in &alert_values {
+            println!("- {}", alert["message"].as_str().unwrap_or(""));
         }
     }
     for message in unavailable {
@@ -1077,6 +1322,139 @@ mod tests {
         write_private_export(&path, b"second\n", true).unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"second\n");
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn reports_every_configured_health_threshold() {
+        let thresholds = HealthConfig::default();
+        let devices = [
+            json!({
+                "kind": "battery",
+                "name": "BAT0",
+                "identity": ["battery", "vendor", "private-battery-serial"],
+                "metrics": {"health_percent": 79, "cycle_count": 1000}
+            }),
+            json!({
+                "kind": "disk",
+                "name": "/dev/nvme0",
+                "identity": ["model-a", "private-disk-serial"],
+                "metrics": {
+                    "percentage_used": 80,
+                    "temperature_c": 70,
+                    "media_errors": 1,
+                    "reallocated_sectors": 1,
+                    "pending_sectors": 1,
+                    "offline_uncorrectable": 1
+                }
+            }),
+        ];
+        let alerts = health_alerts(&devices, &thresholds);
+        let codes = alerts
+            .iter()
+            .map(|alert| alert.value["code"].as_str().unwrap())
+            .collect::<BTreeSet<_>>();
+        assert_eq!(
+            codes,
+            BTreeSet::from([
+                "battery.cycles_high",
+                "battery.health_low",
+                "disk.media_errors",
+                "disk.offline_uncorrectable",
+                "disk.pending_sectors",
+                "disk.reallocated_sectors",
+                "disk.temperature_high",
+                "disk.wear_high",
+            ])
+        );
+        assert_eq!(alerts.len(), 8);
+        let values = alerts
+            .iter()
+            .map(|alert| alert.value.clone())
+            .collect::<Vec<_>>();
+        let encoded = serde_json::to_string(&values).unwrap();
+        assert!(!encoded.contains("private-battery-serial"));
+        assert!(!encoded.contains("private-disk-serial"));
+    }
+
+    #[test]
+    fn health_threshold_boundaries_and_disable_zero_are_safe() {
+        let thresholds = HealthConfig::default();
+        let boundary = [
+            json!({
+                "kind": "battery",
+                "name": "BAT0",
+                "identity": ["battery", "vendor", "serial"],
+                "metrics": {"health_percent": 80, "cycle_count": 999}
+            }),
+            json!({
+                "kind": "disk",
+                "name": "/dev/nvme0",
+                "identity": ["model", "serial"],
+                "metrics": {
+                    "percentage_used": 79,
+                    "temperature_c": 69,
+                    "media_errors": 0,
+                    "reallocated_sectors": 0,
+                    "pending_sectors": 0,
+                    "offline_uncorrectable": 0
+                }
+            }),
+        ];
+        assert!(health_alerts(&boundary, &thresholds).is_empty());
+        let disabled = HealthConfig {
+            battery_health_percent: 0,
+            battery_cycle_count: 0,
+            disk_wear_percent: 0,
+            disk_temperature_c: 0,
+            media_errors: 0,
+            sector_errors: 0,
+        };
+        let bad = [
+            json!({"kind": "battery", "name": "BAT0", "metrics": {"health_percent": 1, "cycle_count": 5000}}),
+            json!({"kind": "disk", "name": "/dev/nvme0", "metrics": {"percentage_used": 100, "temperature_c": 150, "media_errors": 50, "reallocated_sectors": 50}}),
+        ];
+        assert!(health_alerts(&bad, &disabled).is_empty());
+    }
+
+    #[test]
+    fn new_alerts_are_deduplicated_and_threshold_changes_rearm_them() {
+        let old_thresholds = HealthConfig {
+            media_errors: 1,
+            ..HealthConfig::default()
+        };
+        let previous_devices = [json!({
+            "kind": "disk",
+            "name": "/dev/nvme0",
+            "identity": ["model", "private-serial"],
+            "metrics": {"media_errors": 2}
+        })];
+        let previous_alerts = health_alerts(&previous_devices, &old_thresholds);
+        let previous_sample = json!({
+            "devices": previous_devices.clone(),
+            "alert_signatures": previous_alerts
+                .iter()
+                .map(|alert| alert.signature.as_str())
+                .collect::<Vec<_>>()
+        });
+        let new_thresholds = HealthConfig {
+            media_errors: 2,
+            ..HealthConfig::default()
+        };
+        let current_alerts = health_alerts(&previous_devices, &new_thresholds);
+        assert_eq!(
+            new_health_alerts(&current_alerts, Some(&previous_sample), &new_thresholds).len(),
+            1
+        );
+        let same = new_health_alerts(&current_alerts, None, &new_thresholds);
+        assert_eq!(same.len(), 1);
+        let saved = json!({
+            "devices": previous_devices.clone(),
+            "alert_signatures": current_alerts
+                .iter()
+                .map(|alert| alert.signature.as_str())
+                .collect::<Vec<_>>()
+        });
+        assert!(new_health_alerts(&current_alerts, Some(&saved), &new_thresholds).is_empty());
     }
 
     #[test]

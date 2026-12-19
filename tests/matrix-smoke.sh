@@ -14,8 +14,11 @@ grep -xq off /tmp/notify-mode
 /systemcare config show --json >/tmp/systemcare-config.json
 grep -Fq '"retention_days": 90' /tmp/systemcare-config.json
 grep -Fq '"max_reports": 200' /tmp/systemcare-config.json
+grep -Fq '"media_errors": 1' /tmp/systemcare-config.json
 /systemcare config set reports.retention_days 30 >/tmp/systemcare-config-set.txt
 grep -Fq 'reports.retention_days = 30' /tmp/systemcare-config-set.txt
+/systemcare config set health.disk_temperature_c 65 >/tmp/systemcare-health-config-set.txt
+grep -Fq 'health.disk_temperature_c = 65' /tmp/systemcare-health-config-set.txt
 if /systemcare config set reports.retention_days invalid >/dev/null 2>&1; then exit 1; fi
 /systemcare reports --prune --dry-run --json >/tmp/systemcare-prune.json
 grep -Fq '"dry_run": true' /tmp/systemcare-prune.json

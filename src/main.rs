@@ -44,7 +44,7 @@ const HELP: &str = "SystemCareAssistant
   filesystem --device DEVICE --scrub [--install]   проверка размонтированного ext
   memory [--install]  короткий тест выделяемой памяти
   battery          сведения о батарее
-  health [--record] [--json|--install]  состояние батареи и дисков, сравнение замеров
+  health [--record [--scheduled]] [--json|--install]  состояние батареи и дисков, сравнение замеров
   trends [--limit N] [--json]  тренды сохранённых замеров батареи и дисков
   boot [--json]    время загрузки, сбойные службы и ошибки
   support [--json] [--failed-services] [--boot-errors]  отчёт для поддержки

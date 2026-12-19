@@ -77,8 +77,9 @@ systemcare schedule add health weekly mon 09:00
 systemcare schedule add health monthly last 09:00
 ```
 
-Такое задание выполняет `health --record --json`; затем данные доступны в
-`systemcare trends`. Просмотр и удаление выполняются обычно, например
+Такое задание выполняет `health --record --scheduled --json`; затем данные доступны в
+`systemcare trends`, а при включённых уведомлениях оно сообщает о новых пороговых
+предупреждениях. Просмотр и удаление выполняются обычно, например
 `systemcare schedule list` и `systemcare schedule remove health-daily-0900`.
 Для cron SystemCareAssistant добавляет защиту от запуска 28–31 числа в месяце,
 где этот день не является последним.
@@ -135,6 +136,33 @@ systemcare trends --json
 [JSON Schema v1](schemas/health-trends-v1.schema.json). Если история пуста,
 команда завершается успешно и подсказывает, как сохранить первый замер.
 
+### Пороговые предупреждения
+
+По умолчанию `health` предупреждает о снижении остаточной ёмкости батареи ниже
+80 % и достижении 1000 циклов зарядки, износе накопителя от 80 %, температуре
+накопителя от 70 °C, а также о любых ошибках носителя и секторов. В JSON-выводе
+поля `alerts` содержат все текущие срабатывания, а `new_alerts` — только новые
+относительно предыдущего сохранённого замера.
+
+Плановые задания и прямой запуск
+`systemcare health --record --scheduled --json` отправляют desktop-уведомление,
+если включён режим `systemcare reports --notifications on`. Повторный замер с
+тем же состоянием не создаёт дубликат: уведомление снова появится после смены
+устройства, изменения порога или нового типа срабатывания. Серийные номера и
+внутренние идентификаторы в предупреждения и `new_alerts` не попадают.
+
+Пороги настраиваются в разделе `health.*`; значение `0` отключает отдельный
+порог:
+
+```sh
+systemcare config set health.battery_health_percent 75
+systemcare config set health.battery_cycle_count 800
+systemcare config set health.disk_wear_percent 85
+systemcare config set health.disk_temperature_c 65
+systemcare config set health.media_errors 1
+systemcare config set health.sector_errors 1
+```
+
 ## Пакет поддержки для обращения в поддержку
 
 Команда `support export` собирает один JSON-файл для передачи разработчику без
@@ -168,6 +196,7 @@ systemcare config show
 systemcare config set reports.retention_days 30
 systemcare config set reports.max_reports 100
 systemcare config set reports.auto_prune off
+systemcare config set health.disk_temperature_c 65
 systemcare config reset
 ```
 

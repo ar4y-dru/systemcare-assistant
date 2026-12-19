@@ -1,8 +1,9 @@
 #!/bin/sh
 set -eu
 export PATH="/build:$PATH"
-export XDG_STATE_HOME
+export XDG_STATE_HOME XDG_CONFIG_HOME
 XDG_STATE_HOME=$(mktemp -d)
+XDG_CONFIG_HOME=$(mktemp -d)
 sh /tests/cleanup-fixtures.sh
 systemcare cleanup --preview --json systemcare-test-leaf >/tmp/cleanup.json
 grep -q '"estimated_bytes": 12288' /tmp/cleanup.json
@@ -60,14 +61,28 @@ systemcare reports "$id" >/tmp/read-report
 if grep -Fq '@systemcare:' /tmp/read-report; then exit 1; fi
 systemcare support --json >/tmp/support.json
 if grep -Eq 'boot_errors|private-test-serial|XDG_STATE_HOME' /tmp/support.json; then exit 1; fi
+systemcare config set health.media_errors 10 | grep -Fq 'health.media_errors = 10'
+: >/tmp/sent-notifications
+echo 12 >/tmp/fixture-counter
+systemcare health --record --scheduled --json >/tmp/health-alert.json
+grep -Fq '"code": "disk.media_errors"' /tmp/health-alert.json
+test "$(grep -Fc '"code": "disk.media_errors"' /tmp/health-alert.json)" -eq 2
+if grep -Fq private-test-serial /tmp/health-alert.json; then exit 1; fi
+test "$(wc -l < /tmp/sent-notifications)" -eq 1
+systemcare health --record --scheduled --json >/tmp/health-alert-repeat.json
+test "$(wc -l < /tmp/sent-notifications)" -eq 1
+systemcare config set health.media_errors 11 | grep -Fq 'health.media_errors = 11'
+systemcare health --record --scheduled --json >/tmp/health-alert-rearmed.json
+test "$(wc -l < /tmp/sent-notifications)" -eq 2
 systemcare reports --notifications off | grep -qx off
-export XDG_CONFIG_HOME="$XDG_STATE_HOME/config"
 units="$XDG_CONFIG_HOME/systemd/user"
 mkdir -p "$units"
 printf '# Created by SystemCareAssistant\n[Service]\nExecStart=:"/build/systemcare" full --save\n' >"$units/systemcare-daily-0900.service"
+printf '# Created by SystemCareAssistant\n[Service]\nExecStart=:"/build/systemcare" health --record --json\n' >"$units/systemcare-health-daily-0915.service"
 printf '# Unrelated service\n[Service]\nExecStart=:"/build/systemcare" full --save\n' >"$units/systemcare-daily-0800.service"
-systemcare schedule --systemd upgrade | grep -Fq '1.'
+systemcare schedule --systemd upgrade | grep -Fq '2.'
 grep -Fq 'full --save --scheduled' "$units/systemcare-daily-0900.service"
+grep -Fq 'health --record --scheduled --json' "$units/systemcare-health-daily-0915.service"
 grep -q 'full --save$' "$units/systemcare-daily-0800.service"
 systemcare schedule --systemd upgrade | grep -Fq '0.'
 printf 'DASHBOARD_FIXTURES_PASS\n'
