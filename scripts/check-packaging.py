@@ -71,5 +71,7 @@ require("tags: ['v*']" in workflow, "release workflow is not tag-triggered")
 
 schema = text("schemas/diagnostic-report-v1.schema.json")
 require("diagnostic-report-v1.schema.json" in schema, "diagnostic schema identifier is missing")
+trends_schema = text("schemas/health-trends-v1.schema.json")
+require("health-trends-v1.schema.json" in trends_schema, "health trends schema identifier is missing")
 
-print(f"Release metadata: OK (version {version}, MIT, Wayland packages, publishing, schema)")
+print(f"Release metadata: OK (version {version}, MIT, Wayland packages, publishing, schemas)")

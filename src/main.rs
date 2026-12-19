@@ -38,13 +38,14 @@ const HELP: &str = "SystemCareAssistant
   reports --prune [--dry-run] [--json]  применить политику хранения
   config show [--json] | path | set KEY VALUE | reset  пользовательские настройки
   diagnose [PROFILE] [--json] [--include-output]  структурированная диагностика
-  schedule         управление фоновыми проверками
+  schedule         фоновые проверки и периодические health-замеры
   integrity [PACKAGE]  проверка файлов пакетов
   filesystem [--mount PATH] [--scrub [--install]]  проверка файловой системы
   filesystem --device DEVICE --scrub [--install]   проверка размонтированного ext
   memory [--install]  короткий тест выделяемой памяти
   battery          сведения о батарее
   health [--record] [--json|--install]  состояние батареи и дисков, сравнение замеров
+  trends [--limit N] [--json]  тренды сохранённых замеров батареи и дисков
   boot [--json]    время загрузки, сбойные службы и ошибки
   support [--json] [--failed-services] [--boot-errors]  отчёт для поддержки
   support export [--output PATH] [--all] [--force]  безопасный пакет для поддержки
@@ -376,6 +377,7 @@ fn main() -> ExitCode {
         )),
         ["battery"] => battery(),
         ["health", rest @ ..] => dashboard::health(rest),
+        ["trends", rest @ ..] => dashboard::trends(rest),
         ["boot", rest @ ..] => dashboard::boot(rest),
         ["support", rest @ ..] => dashboard::support(rest),
         ["full"] => return diagnostic_exit(diagnostics::full()),

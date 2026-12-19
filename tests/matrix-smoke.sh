@@ -28,6 +28,10 @@ grep -Fq '"profile": "quick"' /tmp/systemcare-diagnose.json
 grep -Fq '"checks": [' /tmp/systemcare-diagnose.json
 /systemcare health --json >/tmp/health.json
 grep -q '"devices":' /tmp/health.json
+/systemcare trends --json >/tmp/trends.json
+grep -Fq '"schema_version": 1' /tmp/trends.json
+grep -Fq '"devices": []' /tmp/trends.json
+if /systemcare trends --limit 0 >/dev/null 2>&1; then exit 1; fi
 /systemcare boot --json >/tmp/boot.json
 grep -q '"failed_services":' /tmp/boot.json
 /systemcare support --json >/tmp/support.json

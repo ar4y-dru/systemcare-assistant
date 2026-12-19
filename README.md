@@ -68,6 +68,18 @@ bsdtar -xf systemcare-linux-x86_64.zip
 systemcare schedule add monthly last 09:00
 ```
 
+По умолчанию задание сохраняет полный отчёт. Для периодического сбора лёгких
+замеров батареи и накопителей добавьте перед расписанием слово `health`:
+
+```sh
+systemcare schedule add health daily 09:00
+systemcare schedule add health weekly mon 09:00
+systemcare schedule add health monthly last 09:00
+```
+
+Такое задание выполняет `health --record --json`; затем данные доступны в
+`systemcare trends`. Просмотр и удаление выполняются обычно, например
+`systemcare schedule list` и `systemcare schedule remove health-daily-0900`.
 Для cron SystemCareAssistant добавляет защиту от запуска 28–31 числа в месяце,
 где этот день не является последним.
 
@@ -102,6 +114,26 @@ systemcare diagnose storage --json --include-output
 проверьте его перед публикацией. Полные отчёты, сохранённые через
 `systemcare full --save`, также содержат структурированное поле
 `diagnostic_report` в `systemcare reports --history --json`.
+
+## Тренды состояния батареи и накопителей
+
+`systemcare health --record` сохраняет измеренные показатели в историю. По этим
+замерам команда `systemcare trends` показывает компактную сводку без серийных
+номеров и других идентификаторов оборудования:
+
+```sh
+systemcare health --record
+systemcare trends
+systemcare trends --limit 14
+systemcare trends --json
+```
+
+Для каждого устройства и показателя выводятся текущее, минимальное и
+максимальное значения, изменение к первому и предыдущему измерению, число точек
+и границы периода. `--limit` ограничивает последние N файлов замеров (от 1 до
+120, по умолчанию 30). Формат `--json` версионирован и описан в
+[JSON Schema v1](schemas/health-trends-v1.schema.json). Если история пуста,
+команда завершается успешно и подсказывает, как сохранить первый замер.
 
 ## Пакет поддержки для обращения в поддержку
 

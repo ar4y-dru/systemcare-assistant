@@ -52,8 +52,10 @@ jobs:
       - name: Validate release metadata
         run: python3 scripts/check-packaging.py
 
-      - name: Validate diagnostic JSON Schema
-        run: python3 -m json.tool schemas/diagnostic-report-v1.schema.json >/dev/null
+      - name: Validate JSON Schemas
+        run: |
+          python3 -m json.tool schemas/diagnostic-report-v1.schema.json >/dev/null
+          python3 -m json.tool schemas/health-trends-v1.schema.json >/dev/null
 
   build:
     needs: quality
