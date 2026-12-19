@@ -29,6 +29,11 @@ systemcare health --record --json >/tmp/health-after.json
 grep -Fq '"recorded": true' /tmp/health-before.json
 grep -Fq '"delta": 3' /tmp/health-after.json
 if grep -Fq private-test-serial /tmp/health-after.json; then exit 1; fi
+systemcare trends --json >/tmp/trends.json
+grep -Fq '"current": 6' /tmp/trends.json
+grep -Fq '"change_previous": 3' /tmp/trends.json
+grep -Fq '"points": 2' /tmp/trends.json
+if grep -Fq private-test-serial /tmp/trends.json; then exit 1; fi
 
 test ! -e /usr/bin/notify-send
 cat >/usr/bin/notify-send <<'NOTIFY'

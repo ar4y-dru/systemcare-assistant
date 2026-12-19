@@ -1,0 +1,99 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/ar4y-dru/systemcare-assistant/blob/main/schemas/health-trends-v1.schema.json",
+  "title": "SystemCareAssistant health trends v1",
+  "description": "Versioned summary of recorded battery and storage health measurements.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "schema",
+    "kind",
+    "samples",
+    "first_unix_ms",
+    "last_unix_ms",
+    "devices"
+  ],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "schema": {
+      "const": "https://github.com/ar4y-dru/systemcare-assistant/blob/main/schemas/health-trends-v1.schema.json"
+    },
+    "kind": { "const": "systemcare.health_trends" },
+    "samples": { "type": "integer", "minimum": 0 },
+    "first_unix_ms": { "$ref": "#/$defs/nullable_timestamp" },
+    "last_unix_ms": { "$ref": "#/$defs/nullable_timestamp" },
+    "devices": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/device" }
+    }
+  },
+  "$defs": {
+    "nullable_timestamp": {
+      "oneOf": [
+        { "type": "integer", "minimum": 0 },
+        { "type": "null" }
+      ]
+    },
+    "nullable_integer": {
+      "oneOf": [
+        { "type": "integer" },
+        { "type": "null" }
+      ]
+    },
+    "metric": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "current",
+        "min",
+        "max",
+        "change_first",
+        "change_previous",
+        "points",
+        "first_unix_ms",
+        "last_unix_ms"
+      ],
+      "properties": {
+        "current": { "type": "integer" },
+        "min": { "type": "integer" },
+        "max": { "type": "integer" },
+        "change_first": { "$ref": "#/$defs/nullable_integer" },
+        "change_previous": { "$ref": "#/$defs/nullable_integer" },
+        "points": { "type": "integer", "minimum": 1 },
+        "first_unix_ms": { "type": "integer", "minimum": 0 },
+        "last_unix_ms": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "device": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "name",
+        "model",
+        "samples",
+        "first_unix_ms",
+        "last_unix_ms",
+        "metrics"
+      ],
+      "properties": {
+        "kind": { "type": "string", "minLength": 1 },
+        "name": { "type": "string", "minLength": 1 },
+        "model": {
+          "oneOf": [
+            { "type": "string", "minLength": 1 },
+            { "type": "null" }
+          ]
+        },
+        "samples": { "type": "integer", "minimum": 1 },
+        "first_unix_ms": { "type": "integer", "minimum": 0 },
+        "last_unix_ms": { "type": "integer", "minimum": 0 },
+        "metrics": {
+          "type": "object",
+          "additionalProperties": { "$ref": "#/$defs/metric" }
+        }
+      }
+    }
+  }
+}

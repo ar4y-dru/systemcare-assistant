@@ -1,5 +1,6 @@
 use crate::{release_value, reports, system_tool, write_json};
 use serde_json::{json, Map, Value};
+use std::collections::BTreeMap;
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
@@ -8,6 +9,7 @@ use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const HEALTH_USAGE: &str = "systemcare health [--record] [--json] [--install]";
+const TRENDS_USAGE: &str = "systemcare trends [--limit N] [--json]";
 const SUPPORT_USAGE: &str = "systemcare support [--json] [--boot-errors] [--failed-services]\nsystemcare support export [--output PATH] [--all] [--failed-services] [--boot-errors] [--force]";
 const SUPPORT_EXPORT_USAGE: &str = "systemcare support export [--output PATH] [--all] [--failed-services] [--boot-errors] [--force]";
 
@@ -517,7 +519,7 @@ fn smart_devices() -> io::Result<(Vec<Value>, Vec<String>)> {
     Ok((measurements, unavailable))
 }
 
-fn previous_samples(directory: &Path) -> io::Result<Vec<Value>> {
+fn previous_samples(directory: &Path, limit: usize) -> io::Result<Vec<Value>> {
     let dir = match fs::read_dir(directory) {
         Ok(dir) => dir,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -531,7 +533,7 @@ fn previous_samples(directory: &Path) -> io::Result<Vec<Value>> {
     entries.sort_unstable_by(|a, b| b.cmp(a));
     Ok(entries
         .into_iter()
-        .take(120)
+        .take(limit)
         .filter_map(|path| {
             let file = OpenOptions::new()
                 .read(true)
@@ -588,6 +590,282 @@ fn changes(current: &Value, samples: &[Value]) -> Value {
     json!(result)
 }
 
+fn metric_label(key: &str) -> &str {
+    match key {
+        "capacity" => "Заряд, %",
+        "health_percent" => "Остаточная ёмкость, %",
+        "energy_full" => "Полная ёмкость, мкВт·ч",
+        "energy_full_design" => "Проектная ёмкость, мкВт·ч",
+        "charge_full" => "Полная ёмкость, мкА·ч",
+        "charge_full_design" => "Проектная ёмкость, мкА·ч",
+        "cycle_count" => "Циклы зарядки",
+        "media_errors" => "Ошибки носителя",
+        "percentage_used" => "Ресурс SSD использован, %",
+        "power_on_hours" => "Наработка, ч",
+        "temperature_c" => "Температура, °C",
+        "reallocated_sectors" => "Переназначенные секторы",
+        "pending_sectors" => "Нестабильные секторы",
+        "offline_uncorrectable" => "Неисправимые секторы",
+        _ => key,
+    }
+}
+
+fn number_as_i128(value: &Value) -> Option<i128> {
+    value
+        .as_i64()
+        .map(i128::from)
+        .or_else(|| value.as_u64().map(i128::from))
+}
+
+fn integer_json(value: i128) -> Value {
+    i64::try_from(value)
+        .map(Value::from)
+        .or_else(|_| u64::try_from(value).map(Value::from))
+        .unwrap_or(Value::Null)
+}
+
+struct DeviceSeries {
+    kind: String,
+    name: String,
+    model: Option<String>,
+    samples: usize,
+    first_unix_ms: u64,
+    last_unix_ms: u64,
+    metrics: BTreeMap<String, Vec<(u64, i128)>>,
+}
+
+fn trends_from_samples(samples: &[Value]) -> Value {
+    let mut ordered = samples
+        .iter()
+        .filter(|sample| sample["recorded_unix_ms"].as_u64().is_some())
+        .collect::<Vec<_>>();
+    ordered.sort_by_key(|sample| sample["recorded_unix_ms"].as_u64().unwrap_or(0));
+
+    let mut sample_times = Vec::with_capacity(ordered.len());
+    let mut devices: BTreeMap<(String, String, String), DeviceSeries> = BTreeMap::new();
+    for sample in &ordered {
+        let Some(time) = sample["recorded_unix_ms"].as_u64() else {
+            continue;
+        };
+        sample_times.push(time);
+        let Some(items) = sample["devices"].as_array() else {
+            continue;
+        };
+        for device in items {
+            let Some(kind) = device["kind"].as_str() else {
+                continue;
+            };
+            let Some(name) = device["name"].as_str() else {
+                continue;
+            };
+            // Identity is used only to keep buckets separate. It is intentionally
+            // absent from the returned summary so serial numbers cannot leak.
+            let identity_value = device.get("identity").unwrap_or(&Value::Null);
+            let identity = identity_value.to_string();
+            let model = identity_value
+                .as_array()
+                .and_then(|parts| match kind {
+                    "battery" => parts.get(2),
+                    "disk" => parts.first(),
+                    _ => None,
+                })
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned);
+            let key = (kind.to_owned(), name.to_owned(), identity);
+            let series = devices.entry(key).or_insert_with(|| DeviceSeries {
+                kind: kind.to_owned(),
+                name: name.to_owned(),
+                model,
+                samples: 0,
+                first_unix_ms: time,
+                last_unix_ms: time,
+                metrics: BTreeMap::new(),
+            });
+            series.samples += 1;
+            series.first_unix_ms = series.first_unix_ms.min(time);
+            series.last_unix_ms = series.last_unix_ms.max(time);
+            let Some(metrics) = device["metrics"].as_object() else {
+                continue;
+            };
+            for (metric, value) in metrics {
+                let Some(value) = number_as_i128(value) else {
+                    continue;
+                };
+                series
+                    .metrics
+                    .entry(metric.clone())
+                    .or_default()
+                    .push((time, value));
+            }
+        }
+    }
+
+    let summaries = devices
+        .into_values()
+        .map(|series| {
+            let metrics = series
+                .metrics
+                .into_iter()
+                .filter_map(|(key, points)| {
+                    let first = points.first()?;
+                    let last = points.last()?;
+                    let previous = points.iter().rev().nth(1);
+                    let minimum = points.iter().map(|(_, value)| *value).min()?;
+                    let maximum = points.iter().map(|(_, value)| *value).max()?;
+                    let change_previous = previous
+                        .map(|(_, value)| integer_json(last.1 - *value))
+                        .unwrap_or(Value::Null);
+                    Some((
+                        key,
+                        json!({
+                            "current": integer_json(last.1),
+                            "min": integer_json(minimum),
+                            "max": integer_json(maximum),
+                            "change_first": integer_json(last.1 - first.1),
+                            "change_previous": change_previous,
+                            "points": points.len(),
+                            "first_unix_ms": first.0,
+                            "last_unix_ms": last.0,
+                        }),
+                    ))
+                })
+                .collect::<Map<_, _>>();
+            json!({
+                "kind": series.kind,
+                "name": series.name,
+                "model": series.model,
+                "samples": series.samples,
+                "first_unix_ms": series.first_unix_ms,
+                "last_unix_ms": series.last_unix_ms,
+                "metrics": metrics,
+            })
+        })
+        .collect::<Vec<_>>();
+
+    json!({
+        "schema_version": 1,
+        "schema": "https://github.com/ar4y-dru/systemcare-assistant/blob/main/schemas/health-trends-v1.schema.json",
+        "kind": "systemcare.health_trends",
+        "samples": ordered.len(),
+        "first_unix_ms": sample_times.first().copied(),
+        "last_unix_ms": sample_times.last().copied(),
+        "devices": summaries,
+    })
+}
+
+fn parse_trends_args(args: &[&str]) -> io::Result<(bool, usize)> {
+    let mut json_format = false;
+    let mut limit = 30usize;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index] {
+            "--json" => json_format = true,
+            "--limit" => {
+                index += 1;
+                let value = args
+                    .get(index)
+                    .ok_or_else(|| io::Error::other(TRENDS_USAGE))?;
+                limit = parse_trend_limit(value)?;
+            }
+            arg if arg.starts_with("--limit=") => {
+                limit = parse_trend_limit(&arg["--limit=".len()..])?;
+            }
+            _ => return Err(io::Error::other(TRENDS_USAGE)),
+        }
+        index += 1;
+    }
+    Ok((json_format, limit))
+}
+
+fn parse_trend_limit(value: &str) -> io::Result<usize> {
+    value
+        .parse::<usize>()
+        .ok()
+        .filter(|limit| (1..=120).contains(limit))
+        .ok_or_else(|| io::Error::other(TRENDS_USAGE))
+}
+
+fn format_unix_ms(value: &Value) -> String {
+    value
+        .as_u64()
+        .and_then(|time| i64::try_from(time).ok())
+        .and_then(chrono::DateTime::<chrono::Utc>::from_timestamp_millis)
+        .map(|time| {
+            time.with_timezone(&chrono::Local)
+                .format("%Y-%m-%d %H:%M")
+                .to_string()
+        })
+        .unwrap_or_else(|| "время неизвестно".into())
+}
+
+fn signed_delta(value: &Value) -> String {
+    value
+        .as_i64()
+        .map_or_else(|| "нет данных".into(), |delta| format!("{delta:+}"))
+}
+
+pub fn trends(args: &[&str]) -> io::Result<()> {
+    let (json_format, limit) = parse_trends_args(args)?;
+    crate::progress::report(10, "Тренды · чтение истории");
+    let directory = reports::state_directory()?.join("health");
+    let samples = previous_samples(&directory, limit)?;
+    let summary = trends_from_samples(&samples);
+    if json_format {
+        let result = write_json(&summary);
+        if result.is_ok() {
+            crate::progress::report(100, "Тренды готовы");
+        }
+        return result;
+    }
+
+    let sample_count = summary["samples"].as_u64().unwrap_or(0);
+    if sample_count == 0 {
+        println!("История замеров пока пуста.");
+        println!("Сохраните первый замер командой: systemcare health --record");
+        crate::progress::report(100, "Тренды готовы");
+        return Ok(());
+    }
+
+    println!(
+        "Тренды по замерам: {} ({} — {}).",
+        sample_count,
+        format_unix_ms(&summary["first_unix_ms"]),
+        format_unix_ms(&summary["last_unix_ms"])
+    );
+    for device in summary["devices"].as_array().into_iter().flatten() {
+        let kind = match device["kind"].as_str() {
+            Some("battery") => "Батарея",
+            Some("disk") => "Накопитель",
+            _ => "Устройство",
+        };
+        let model = device["model"]
+            .as_str()
+            .map(|value| format!(" ({value})"))
+            .unwrap_or_default();
+        println!(
+            "\n=== {} {}{} ===",
+            kind,
+            device["name"].as_str().unwrap_or(""),
+            model
+        );
+        for (key, metric) in device["metrics"].as_object().into_iter().flatten() {
+            println!(
+                "{}: {} (мин {}, макс {}, к первому {}, к предыдущему {}, точек {})",
+                metric_label(key),
+                metric["current"],
+                metric["min"],
+                metric["max"],
+                signed_delta(&metric["change_first"]),
+                signed_delta(&metric["change_previous"]),
+                metric["points"]
+            );
+        }
+    }
+    crate::progress::report(100, "Тренды готовы");
+    Ok(())
+}
+
 pub fn health(args: &[&str]) -> io::Result<()> {
     let install = args.contains(&"--install");
     let json_format = args.contains(&"--json");
@@ -630,7 +908,7 @@ pub fn health(args: &[&str]) -> io::Result<()> {
     crate::progress::report(85, "Замеры · сравнение истории");
     devices.sort_unstable_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
     let dir = reports::state_directory()?.join("health");
-    let prior = previous_samples(&dir)?;
+    let prior = previous_samples(&dir, 120)?;
     let time = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(io::Error::other)?
@@ -673,23 +951,7 @@ pub fn health(args: &[&str]) -> io::Result<()> {
         println!("\n=== {} ===", device["name"].as_str().unwrap_or(""));
         if let Some(metrics) = device["metrics"].as_object() {
             for (key, value) in metrics {
-                let label = match key.as_str() {
-                    "capacity" => "Заряд, %",
-                    "health_percent" => "Остаточная ёмкость, %",
-                    "energy_full" => "Полная ёмкость, мкВт·ч",
-                    "energy_full_design" => "Проектная ёмкость, мкВт·ч",
-                    "charge_full" => "Полная ёмкость, мкА·ч",
-                    "charge_full_design" => "Проектная ёмкость, мкА·ч",
-                    "cycle_count" => "Циклы зарядки",
-                    "media_errors" => "Ошибки носителя",
-                    "percentage_used" => "Ресурс SSD использован, %",
-                    "power_on_hours" => "Наработка, ч",
-                    "temperature_c" => "Температура, °C",
-                    "reallocated_sectors" => "Переназначенные секторы",
-                    "pending_sectors" => "Нестабильные секторы",
-                    "offline_uncorrectable" => "Неисправимые секторы",
-                    _ => key,
-                };
+                let label = metric_label(key);
                 let delta = device["changes"][key]["delta"]
                     .as_i64()
                     .map_or_else(String::new, |delta| {
@@ -730,6 +992,66 @@ mod tests {
             trend["temperature_c"],
             json!({"delta":-11, "previous_unix_ms":20})
         );
+    }
+
+    #[test]
+    fn builds_compact_trends_without_device_identities() {
+        let samples = [
+            json!({
+                "recorded_unix_ms": 300,
+                "devices": [
+                    {"kind":"disk", "name":"/dev/nvme0", "identity":["model-a", "private-serial-a"], "metrics":{"media_errors":9, "temperature_c":25}},
+                    {"kind":"disk", "name":"/dev/nvme0", "identity":["model-b", "private-serial-b"], "metrics":{"media_errors":40}}
+                ]
+            }),
+            json!({
+                "recorded_unix_ms": 100,
+                "devices": [
+                    {"kind":"disk", "name":"/dev/nvme0", "identity":["model-a", "private-serial-a"], "metrics":{"media_errors":3, "temperature_c":30}}
+                ]
+            }),
+            json!({
+                "recorded_unix_ms": 200,
+                "devices": [
+                    {"kind":"disk", "name":"/dev/nvme0", "identity":["model-a", "private-serial-a"], "metrics":{"media_errors":7, "temperature_c":25}},
+                    {"kind":"disk", "name":"/dev/nvme0", "identity":["model-b", "private-serial-b"], "metrics":{"media_errors":20}}
+                ]
+            }),
+        ];
+        let summary = trends_from_samples(&samples);
+        assert_eq!(summary["samples"], 3);
+        assert_eq!(summary["first_unix_ms"], 100);
+        assert_eq!(summary["last_unix_ms"], 300);
+        let devices = summary["devices"].as_array().unwrap();
+        assert_eq!(devices.len(), 2);
+        let primary = devices
+            .iter()
+            .find(|device| device["metrics"]["media_errors"]["current"] == 9)
+            .unwrap();
+        assert_eq!(primary["metrics"]["media_errors"]["min"], 3);
+        assert_eq!(primary["metrics"]["media_errors"]["max"], 9);
+        assert_eq!(primary["metrics"]["media_errors"]["change_first"], 6);
+        assert_eq!(primary["metrics"]["media_errors"]["change_previous"], 2);
+        assert_eq!(primary["metrics"]["media_errors"]["points"], 3);
+        assert_eq!(primary["metrics"]["temperature_c"]["change_previous"], 0);
+        let encoded = serde_json::to_string(&summary).unwrap();
+        assert!(!encoded.contains("private-serial"));
+    }
+
+    #[test]
+    fn empty_trends_and_argument_validation_are_safe() {
+        let summary = trends_from_samples(&[]);
+        assert_eq!(summary["samples"], 0);
+        assert_eq!(summary["devices"], json!([]));
+        assert!(summary["first_unix_ms"].is_null());
+        assert_eq!(parse_trends_args(&[]).unwrap(), (false, 30));
+        assert_eq!(
+            parse_trends_args(&["--json", "--limit=12"]).unwrap(),
+            (true, 12)
+        );
+        assert!(parse_trends_args(&["--limit", "0"]).is_err());
+        assert!(parse_trends_args(&["--limit", "121"]).is_err());
+        assert!(parse_trends_args(&["--unknown"]).is_err());
     }
 
     #[test]

@@ -8,7 +8,7 @@ use std::process::{Command, Stdio};
 
 const MARKER: &str = "# Created by SystemCareAssistant\n";
 const CRON_MARKER: &str = " # systemcare:";
-const USAGE: &str = "systemcare schedule [--systemd|--cron] list | add daily HH:MM | add weekly mon HH:MM | add monthly DAY|last HH:MM | remove ID | upgrade";
+const USAGE: &str = "systemcare schedule [--systemd|--cron] list | add [health] daily HH:MM | add [health] weekly mon HH:MM | add [health] monthly DAY|last HH:MM | remove ID | upgrade";
 const DAYS: [&str; 7] = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
 
 #[derive(Clone, Copy)]
@@ -27,7 +27,14 @@ impl Backend {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum JobKind {
+    Full,
+    Health,
+}
+
 struct Job {
+    kind: JobKind,
     id: String,
     calendar: String,
     cron: String,
@@ -35,6 +42,10 @@ struct Job {
 }
 
 fn parse_job(parts: &[&str]) -> Option<Job> {
+    let (kind, parts) = match parts {
+        ["health", rest @ ..] => (JobKind::Health, rest),
+        _ => (JobKind::Full, parts),
+    };
     let time = parts.last()?;
     let (hour, minute) = time.split_once(':')?;
     if hour.len() != 2
@@ -92,8 +103,14 @@ fn parse_job(parts: &[&str]) -> Option<Job> {
         }
         _ => return None,
     };
+    let task = if kind == JobKind::Health {
+        "health-"
+    } else {
+        ""
+    };
     Some(Job {
-        id: format!("{id}-{hour}{minute}"),
+        kind,
+        id: format!("{task}{id}-{hour}{minute}"),
         calendar: format!("{date} {time}:00"),
         cron: format!("{minute} {hour} {cron_day} * {cron_week}"),
         last_day,
@@ -101,17 +118,23 @@ fn parse_job(parts: &[&str]) -> Option<Job> {
 }
 
 fn valid_id(id: &str) -> bool {
-    let Some((frequency, time)) = id.rsplit_once('-') else {
+    let Some((without_time, compact_time)) = id.rsplit_once('-') else {
         return false;
     };
-    if time.len() != 4 || !time.bytes().all(|ch| ch.is_ascii_digit()) {
+    if compact_time.len() != 4 || !compact_time.bytes().all(|ch| ch.is_ascii_digit()) {
         return false;
     }
-    let time = format!("{}:{}", &time[..2], &time[2..]);
-    let parts: Vec<_> = frequency
-        .split('-')
-        .chain(std::iter::once(time.as_str()))
-        .collect();
+    let (task, frequency) = match without_time.strip_prefix("health-") {
+        Some(frequency) => (Some("health"), frequency),
+        None => (None, without_time),
+    };
+    let time = format!("{}:{}", &compact_time[..2], &compact_time[2..]);
+    let mut parts = Vec::new();
+    if let Some(task) = task {
+        parts.push(task);
+    }
+    parts.extend(frequency.split('-'));
+    parts.push(time.as_str());
     parse_job(&parts).is_some_and(|job| job.id == id)
 }
 
@@ -201,11 +224,18 @@ fn owned(path: &Path) -> bool {
         && fs::read_to_string(path).is_ok_and(|data| data.starts_with(MARKER))
 }
 
+fn job_action(job: &Job) -> &'static str {
+    match job.kind {
+        JobKind::Full => "full --save --scheduled",
+        JobKind::Health => "health --record --json",
+    }
+}
+
 fn systemd_action(job: &Job) -> String {
     if job.last_day {
         format!("schedule --run-if-due {}", job.id)
     } else {
-        "full --save --scheduled".to_string()
+        job_action(job).to_string()
     }
 }
 
@@ -393,6 +423,7 @@ fn cron_entry(line: &str) -> Option<(&str, &str)> {
     if !valid_id(id)
         || !(command.ends_with(" full --save >/dev/null 2>&1")
             || command.ends_with(" full --save --scheduled >/dev/null 2>&1")
+            || command.ends_with(" health --record --json >/dev/null 2>&1")
             || command.ends_with(&guarded))
     {
         return None;
@@ -412,7 +443,7 @@ fn cron_command(job: &Job, executable: &str, state: Option<&Path>) -> io::Result
     let action = if job.last_day {
         format!("schedule --run-if-due {} >/dev/null 2>&1", job.id)
     } else {
-        "full --save --scheduled >/dev/null 2>&1".to_string()
+        format!("{} >/dev/null 2>&1", job_action(job))
     };
     Ok(format!("{state}{} {action}", shell_quote(executable)?))
 }
@@ -434,7 +465,7 @@ fn cron_add(job: &Job, executable: &str) -> io::Result<()> {
     table.push_str(&format!("{} {command}{CRON_MARKER}{}\n", job.cron, job.id));
     cron_write(&old, &table)?;
     println!(
-        "Расписание сохранено в пользовательском crontab. Для полного отчёта требуется работающий cron."
+        "Расписание сохранено в пользовательском crontab. Для его выполнения требуется работающий cron."
     );
     Ok(())
 }
@@ -539,7 +570,9 @@ fn is_last_day(date: chrono::NaiveDate) -> bool {
 }
 
 pub fn run_if_due(id: &str) -> io::Result<Option<std::process::ExitCode>> {
-    if !valid_id(id) || !id.starts_with("monthly-last-") {
+    let health = id.starts_with("health-");
+    let monthly_last = id.starts_with("monthly-last-") || id.starts_with("health-monthly-last-");
+    if !valid_id(id) || !monthly_last {
         return Err(io::Error::other(
             "Некорректная задача последнего дня месяца.",
         ));
@@ -548,7 +581,12 @@ pub fn run_if_due(id: &str) -> io::Result<Option<std::process::ExitCode>> {
     if !is_last_day(today) {
         return Ok(None);
     }
-    crate::reports::record_full(true).map(Some)
+    if health {
+        crate::dashboard::health(&["--record", "--json"])?;
+        Ok(Some(std::process::ExitCode::SUCCESS))
+    } else {
+        crate::reports::record_full(true).map(Some)
+    }
 }
 
 pub fn run(args: &[&str]) -> io::Result<()> {
@@ -639,6 +677,38 @@ mod tests {
     fn ordinary_systemd_job_runs_full_report() {
         let job = parse_job(&["monthly", "31", "06:17"]).unwrap();
         assert_eq!(systemd_action(&job), "full --save --scheduled");
+    }
+
+    #[test]
+    fn parses_and_schedules_health_snapshots() {
+        let job = parse_job(&["health", "daily", "09:30"]).unwrap();
+        assert_eq!(job.kind, JobKind::Health);
+        assert_eq!(job.id, "health-daily-0930");
+        assert_eq!(systemd_action(&job), "health --record --json");
+        assert_eq!(
+            cron_command(&job, "/usr/bin/systemcare", None).unwrap(),
+            "'/usr/bin/systemcare' health --record --json >/dev/null 2>&1"
+        );
+        assert!(valid_id("health-daily-0930"));
+    }
+
+    #[test]
+    fn schedules_health_snapshot_on_the_last_month_day() {
+        let job = parse_job(&["health", "monthly", "last", "09:30"]).unwrap();
+        assert_eq!(job.id, "health-monthly-last-0930");
+        assert!(job.last_day);
+        assert_eq!(
+            systemd_action(&job),
+            "schedule --run-if-due health-monthly-last-0930"
+        );
+        assert!(valid_id("health-monthly-last-0930"));
+        assert!(!valid_id("health-monthly-32-0930"));
+    }
+
+    #[test]
+    fn recognizes_health_snapshot_cron_entry() {
+        let line = "30 9 * * * XDG_STATE_HOME='/home/user/.local/state' '/usr/bin/systemcare' health --record --json >/dev/null 2>&1 # systemcare:health-daily-0930";
+        assert_eq!(cron_entry(line), Some(("health-daily-0930", "30 9 * * *")));
     }
 
     #[test]
