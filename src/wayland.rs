@@ -44,6 +44,24 @@ fn window(app: &gtk::Application) {
         button.set_action_name(Some("win.read"));
         button.set_action_target_value(Some(&command.to_variant()));
     }
+    let diagnose_profiles = ["Быстрая", "Накопители", "Загрузка", "Полная"];
+    let diagnose_commands = ["quick", "storage", "boot", "full"];
+    let diagnose_profile = gtk::DropDown::from_strings(&diagnose_profiles);
+    diagnose_profile.set_tooltip_text(Some("Профиль структурированной диагностики"));
+    actions.append(&diagnose_profile);
+    let diagnose = gtk::Button::with_label("Диагностика");
+    diagnose.set_action_name(Some("win.read"));
+    diagnose.set_action_target_value(Some(&"diagnose:quick".to_variant()));
+    diagnose_profile.connect_selected_notify({
+        let diagnose = diagnose.clone();
+        move |profile| {
+            let index = profile.selected() as usize;
+            if let Some(command) = diagnose_commands.get(index) {
+                diagnose.set_action_target_value(Some(&format!("diagnose:{command}").to_variant()));
+            }
+        }
+    });
+    actions.append(&diagnose);
     let copy = gtk::Button::from_icon_name("edit-copy-symbolic");
     copy.set_tooltip_text(Some("Копировать журнал или пакет"));
     let save = gtk::Button::from_icon_name("document-save-symbolic");
@@ -86,21 +104,37 @@ fn window(app: &gtk::Application) {
     let status_for_read = status.clone();
     let buffer_for_read = buffer.clone();
     read.connect_activate(move |action, arg| {
-        let Some(command @ ("boot" | "health" | "support")) = arg.and_then(glib::Variant::str)
-        else {
+        let Some(command) = arg.and_then(glib::Variant::str) else {
+            return;
+        };
+        let (command, diagnose_profile) = if let Some(profile) = command.strip_prefix("diagnose:") {
+            if !matches!(profile, "quick" | "storage" | "boot" | "full") {
+                return;
+            }
+            ("diagnose", Some(profile.to_owned()))
+        } else if matches!(command, "boot" | "health" | "support") {
+            (command, None)
+        } else {
             return;
         };
         let command = command.to_owned();
         let is_support = command == "support";
+        let is_diagnose = diagnose_profile.is_some();
         support_mode_for_read.set(is_support);
         action.set_enabled(false);
-        status_for_read.set_text("Проверка выполняется…");
+        status_for_read.set_text(if is_diagnose {
+            "Диагностика выполняется…"
+        } else {
+            "Проверка выполняется…"
+        });
         let (send, receive) = std::sync::mpsc::sync_channel(1);
         std::thread::spawn(move || {
             let result = std::env::current_exe().and_then(|executable| {
                 let mut process = Command::new(executable);
                 if is_support {
                     process.args(["support", "export", "--output", "-"]);
+                } else if let Some(profile) = diagnose_profile {
+                    process.args(["diagnose", &profile]);
                 } else {
                     process.arg(&command);
                 }
@@ -123,14 +157,16 @@ fn window(app: &gtk::Application) {
                     let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
                     text.push_str(&String::from_utf8_lossy(&output.stderr));
                     buffer.set_text(&text);
-                    status.set_text(if output.status.success() {
-                        if is_support {
+                    status.set_text(match output.status.code() {
+                        Some(0) if is_support => {
                             "Пакет поддержки готов — проверьте перед отправкой"
-                        } else {
-                            "Готово"
                         }
-                    } else {
-                        "Проверка завершилась с ошибкой"
+                        Some(0) if is_diagnose => "Диагностика завершена",
+                        Some(0) => "Готово",
+                        Some(1) if is_diagnose => "Диагностика завершена с замечаниями",
+                        Some(3) if is_diagnose => "Диагностика выполнена частично",
+                        Some(1) if !is_support => "Проверка завершилась с замечаниями",
+                        _ => "Проверка завершилась с ошибкой",
                     });
                 }
                 Err(error) => status.set_text(&error.to_string()),
@@ -217,6 +253,29 @@ fn window(app: &gtk::Application) {
     if std::env::var_os("SYSTEMCARE_WAYLAND_TEST").is_some() {
         let app = app.clone();
         glib::MainContext::default().spawn_local(async move {
+            read.activate(Some(&"diagnose:quick".to_variant()));
+            for _ in 0..50 {
+                if read.is_enabled() {
+                    break;
+                }
+                glib::timeout_future(Duration::from_millis(80)).await;
+            }
+            assert!(read.is_enabled(), "structured diagnostics timed out");
+            let diagnostic_text = buffer.text(&buffer.start_iter(), &buffer.end_iter(), true);
+            assert!(
+                diagnostic_text.contains("Итог диагностики:"),
+                "structured diagnostic summary is missing"
+            );
+            assert!(
+                matches!(
+                    status.text().as_str(),
+                    "Диагностика завершена"
+                        | "Диагностика завершена с замечаниями"
+                        | "Диагностика выполнена частично"
+                ),
+                "unexpected diagnostic status: {}",
+                status.text()
+            );
             read.activate(Some(&"support".to_variant()));
             for _ in 0..50 {
                 if read.is_enabled() {

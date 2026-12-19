@@ -109,9 +109,13 @@ proc exercise {directory locale mode} {
         expr {[winfo width .checks.row_full] > 100 &&
               [winfo width .checks.full] == [winfo width .checks.row_full] &&
               [.checks.full cget -style] eq "CheckListPrimary.TButton" &&
-              [.checks.integrity cget -style] eq "CheckList.TButton"}
+              [.checks.diagnose cget -style] eq "CheckList.TButton"}
     }] "Advanced checks rows are detached from their flat list"
-    send $app {destroy .checks}
+    send $app {.checks.diagnose invoke; update idletasks}
+    eventually {send $app {winfo viewable .diagnose}} "diagnostic profile dialog"
+    visible $app {.diagnose.title .diagnose.summary .diagnose.profile .diagnose.start .diagnose.close}
+    require [send $app {expr {[llength [.diagnose.profile cget -values]] == 4 && [.diagnose.profile current] == 0}}] "Diagnostic profile selector is incomplete"
+    send $app {destroy .diagnose}
     send $app {set ::status "Проверка завершилась с замечаниями. Подробности в журнале."}
     send $app {
         handleProgressLine "@systemcare:progress:37:SMART /dev/nvme0"
@@ -151,6 +155,18 @@ proc exercise {directory locale mode} {
     eventually {send $app {expr {$::activeJob eq "" && [string first {systemcare --help} [.body.report.text get 1.0 end]] >= 0}}} "command from menu"
     require [send $app {expr {[string first {сведения о батарее} [.body.report.text get 1.0 end]] >= 0}}] "CLI output missing or misdecoded"
     require [send $app {expr {[hasPrivilegeIssue {Permission denied}] && [hasPrivilegeIssue {No authentication agent found}] && ![hasPrivilegeIssue {clean output}]}}] "Privilege failures are not recognized for user-facing status"
+    require [send $app {
+        set output [join [list \
+            "Итог диагностики: есть замечания" \
+            "Проверок: 3; выполнено: 2; с замечаниями: 1; частично: 0; ошибок: 0." \
+            {[disk_missing] Накопитель не найден.} \
+            "  Рекомендация: Проверьте подключение накопителя."] "\n"]
+        set summary [journalSummary {diagnose quick} $output 1 check]
+        expr {[string first "Итог: есть замечания" $summary] >= 0 &&
+              [string first "Проверок: 3" $summary] >= 0 &&
+              [string first "disk_missing: Накопитель не найден." $summary] >= 0 &&
+              [string first "Рекомендация:" $summary] < 0}
+    }] "Structured diagnostic summary lost findings"
     set firstEntry [send $app {dict get [lindex $::journalEntries end] id}]
     set firstSequence [string range $firstEntry 5 end]
     require [send $app [format {expr {[.body.report.text tag cget tech%s -elide] == 1}} $firstSequence]] "Technical details are expanded by default"

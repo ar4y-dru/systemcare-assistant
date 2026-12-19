@@ -27,6 +27,13 @@ wish /dev/stdin <<'TCL'
 proc assert {condition message} {
     if {!$condition} {error $message}
 }
+proc eventually {condition description} {
+    for {set i 0} {$i < 120} {incr i} {
+        if {[uplevel 1 $condition]} {return}
+        after 50
+    }
+    error "Timed out: $description"
+}
 proc exercise {} {
     wm withdraw .
     set app ""
@@ -54,6 +61,46 @@ proc exercise {} {
         set report [send $app {.body.report.text get 1.0 end}]
         assert [expr {[string first "\$ systemcare $command" $report] >= 0}] "Missing output: $command"
     }
+    send $app {.body.bar.more invoke; .checks.diagnose invoke}
+    eventually {send $app {expr {[winfo viewable .diagnose] && [llength [.diagnose.profile cget -values]] == 4}}} "diagnostic profile dialog"
+    assert [expr {[send $app {.diagnose.profile current}] == 0}] "Wrong default diagnostic profile"
+    set diagnoseProfiles [send $app {
+        set labels [.diagnose.profile cget -values]
+        set ids {}
+        for {set i 0} {$i < [llength $labels]} {incr i} {
+            .diagnose.profile current $i
+            lappend ids [lindex $::diagnoseProfiles [expr {$i * 2 + 1}]]
+        }
+        set ids
+    }]
+    assert [expr {
+        [lindex $diagnoseProfiles 0] eq "Быстрая диагностика" &&
+        [lindex $diagnoseProfiles 1] eq "Накопители и файловые системы" &&
+        [lindex $diagnoseProfiles 2] eq "Загрузка и ядро" &&
+        [lindex $diagnoseProfiles 3] eq "Полная диагностика"
+    }] "Wrong diagnostic profile labels: $diagnoseProfiles"
+    send $app {.diagnose.profile current 0; .diagnose.start invoke}
+    for {set i 0} {$i < 300} {incr i} {
+        if {![send $app {.body.bar.more instate disabled}]} break
+        after 50
+    }
+    assert [expr {$i < 300}] "Structured diagnostics timed out"
+    set report [send $app {.body.report.text get 1.0 end}]
+    set status [send $app {set status}]
+    assert [expr {[string first "Итог: есть замечания" $report] >= 0 || [string first "Итог: выполнено" $report] >= 0 || [string first "Итог: выполнено частично" $report] >= 0 || [string first "Итог: ошибка" $report] >= 0}] "Missing structured diagnostic summary"
+    assert [expr {[string first "Структурированная диагностика:" $report] >= 0}] "Missing structured diagnostic title"
+    assert [expr {[string first "Проверок:" $report] >= 0}] "Missing structured diagnostic counts"
+    assert [expr {$status in {"Диагностика завершена." "Диагностика завершена с замечаниями." "Диагностика выполнена частично."}}] "Unexpected structured diagnostic status: $status"
+    send $app {.body.bar.more invoke; .checks.diagnose invoke}
+    eventually {send $app {expr {[winfo viewable .diagnose]}}} "diagnostic profile dialog"
+    send $app {.diagnose.profile current 1; .diagnose.start invoke}
+    for {set i 0} {$i < 300} {incr i} {
+        if {![send $app {.body.bar.more instate disabled}]} break
+        after 50
+    }
+    assert [expr {$i < 300}] "Storage diagnostic profile timed out"
+    set report [send $app {.body.report.text get 1.0 end}]
+    assert [expr {[string first "Структурированная диагностика: Накопители и файловые системы" $report] >= 0}] "Selected diagnostic profile was not passed to CLI"
     if {[info exists ::env(DIAGNOSTICS_FIXTURES)]} {
         send $app {.body.bar.more invoke; .checks.filesystem invoke}
         for {set i 0} {$i < 200} {incr i} {
@@ -147,7 +194,7 @@ proc exercise {} {
             set remark [dict get [lindex $::journalEntries end] id]
             expr {[.body.report.text tag cget hidden$normal -elide] == 1 &&
                   [.body.report.text tag cget hidden$remark -elide] == 0}
-        }]] "Filter did not hide normal entries"
+        }}]] "Filter did not hide normal entries"
         send $app {saveJournal /tmp/systemcare-gui-export.txt; setReportFilter all}
         set exported [open /tmp/systemcare-gui-export.txt r]
         set value [read $exported]
