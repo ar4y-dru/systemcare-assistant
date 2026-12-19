@@ -227,7 +227,7 @@ fn owned(path: &Path) -> bool {
 fn job_action(job: &Job) -> &'static str {
     match job.kind {
         JobKind::Full => "full --save --scheduled",
-        JobKind::Health => "health --record --json",
+        JobKind::Health => "health --record --scheduled --json",
     }
 }
 
@@ -424,6 +424,7 @@ fn cron_entry(line: &str) -> Option<(&str, &str)> {
         || !(command.ends_with(" full --save >/dev/null 2>&1")
             || command.ends_with(" full --save --scheduled >/dev/null 2>&1")
             || command.ends_with(" health --record --json >/dev/null 2>&1")
+            || command.ends_with(" health --record --scheduled --json >/dev/null 2>&1")
             || command.ends_with(&guarded))
     {
         return None;
@@ -507,6 +508,18 @@ fn upgrade(backend: Backend) -> io::Result<usize> {
                             count += 1;
                             continue;
                         }
+                        if let Some(prefix) =
+                            command.strip_suffix(" health --record --json >/dev/null 2>&1")
+                        {
+                            revised.push_str(&format!(
+                                "{prefix} health --record --scheduled --json >/dev/null 2>&1{CRON_MARKER}{id}"
+                            ));
+                            if line.ends_with('\n') {
+                                revised.push('\n');
+                            }
+                            count += 1;
+                            continue;
+                        }
                     }
                 }
                 revised.push_str(line);
@@ -541,6 +554,26 @@ fn upgrade(backend: Backend) -> io::Result<usize> {
                 {
                     revised =
                         revised.replacen(&format!("{exec}\n"), &format!("{exec} --scheduled\n"), 1);
+                }
+                if let Some(exec) = revised
+                    .lines()
+                    .find(|line| {
+                        line.starts_with("ExecStart=:") && line.ends_with(" health --record --json")
+                    })
+                    .map(str::to_string)
+                {
+                    revised = revised.replacen(
+                        &format!("{exec}\n"),
+                        &format!(
+                            "{}\n",
+                            exec.replacen(
+                                " health --record --json",
+                                " health --record --scheduled --json",
+                                1
+                            )
+                        ),
+                        1,
+                    );
                 }
                 if old == revised {
                     continue;
@@ -582,7 +615,7 @@ pub fn run_if_due(id: &str) -> io::Result<Option<std::process::ExitCode>> {
         return Ok(None);
     }
     if health {
-        crate::dashboard::health(&["--record", "--json"])?;
+        crate::dashboard::health(&["--record", "--scheduled", "--json"])?;
         Ok(Some(std::process::ExitCode::SUCCESS))
     } else {
         crate::reports::record_full(true).map(Some)
@@ -684,10 +717,10 @@ mod tests {
         let job = parse_job(&["health", "daily", "09:30"]).unwrap();
         assert_eq!(job.kind, JobKind::Health);
         assert_eq!(job.id, "health-daily-0930");
-        assert_eq!(systemd_action(&job), "health --record --json");
+        assert_eq!(systemd_action(&job), "health --record --scheduled --json");
         assert_eq!(
             cron_command(&job, "/usr/bin/systemcare", None).unwrap(),
-            "'/usr/bin/systemcare' health --record --json >/dev/null 2>&1"
+            "'/usr/bin/systemcare' health --record --scheduled --json >/dev/null 2>&1"
         );
         assert!(valid_id("health-daily-0930"));
     }
@@ -707,8 +740,13 @@ mod tests {
 
     #[test]
     fn recognizes_health_snapshot_cron_entry() {
-        let line = "30 9 * * * XDG_STATE_HOME='/home/user/.local/state' '/usr/bin/systemcare' health --record --json >/dev/null 2>&1 # systemcare:health-daily-0930";
+        let line = "30 9 * * * XDG_STATE_HOME='/home/user/.local/state' '/usr/bin/systemcare' health --record --scheduled --json >/dev/null 2>&1 # systemcare:health-daily-0930";
         assert_eq!(cron_entry(line), Some(("health-daily-0930", "30 9 * * *")));
+        let legacy = "30 9 * * * XDG_STATE_HOME='/home/user/.local/state' '/usr/bin/systemcare' health --record --json >/dev/null 2>&1 # systemcare:health-daily-0930";
+        assert_eq!(
+            cron_entry(legacy),
+            Some(("health-daily-0930", "30 9 * * *"))
+        );
     }
 
     #[test]

@@ -233,7 +233,10 @@ pub fn record_full(scheduled: bool) -> io::Result<ExitCode> {
             .cloned()
             .collect::<Vec<_>>();
         if !new.is_empty() {
-            let _ = notify(&format!("{}\nОтчёт {}", new.join("\n"), id));
+            let _ = notify(
+                "Фоновая диагностика SystemCare",
+                &format!("{}\nОтчёт {}", new.join("\n"), id),
+            );
         }
     }
     if let Err(error) = prune_after_save(&dir) {
@@ -502,7 +505,7 @@ pub fn history(rows: bool, json_format: bool) -> io::Result<()> {
     Ok(())
 }
 
-fn notifications_enabled() -> io::Result<bool> {
+pub(crate) fn notifications_enabled() -> io::Result<bool> {
     let enabled = state_directory()?.join("notifications");
     match fs::symlink_metadata(enabled) {
         Ok(meta) => Ok(meta.is_file()),
@@ -556,7 +559,7 @@ pub fn notifications(args: &[&str]) -> io::Result<()> {
     Ok(())
 }
 
-fn notify(message: &str) -> io::Result<()> {
+pub(crate) fn notify(title: &str, message: &str) -> io::Result<()> {
     let tool = crate::system_tool("notify-send")
         .ok_or_else(|| io::Error::other("notify-send недоступен."))?;
     let mut command = Command::new(tool);
@@ -570,12 +573,7 @@ fn notify(message: &str) -> io::Result<()> {
         command.env("DBUS_SESSION_BUS_ADDRESS", format!("unix:path={bus}"));
     }
     command
-        .args([
-            "--app-name=SystemCare",
-            "--",
-            "Фоновая диагностика SystemCare",
-            message,
-        ])
+        .args(["--app-name=SystemCare", "--", title, message])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
