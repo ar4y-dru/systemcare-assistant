@@ -8,6 +8,119 @@ use std::{
     rc::Rc,
 };
 
+#[derive(Debug, Eq, PartialEq)]
+struct SafeAction {
+    label: &'static str,
+    command: String,
+}
+
+fn valid_finding_identifier(value: &str) -> bool {
+    let mut chars = value.chars();
+    matches!(chars.next(), Some('a'..='z'))
+        && chars.all(|character| {
+            character.is_ascii_lowercase() || character.is_ascii_digit() || character == '_'
+        })
+}
+
+fn valid_finding_code(code: &str) -> bool {
+    code.split('.').count() >= 2 && code.split('.').all(valid_finding_identifier)
+}
+
+fn diagnostic_finding_codes(output: &str) -> Vec<String> {
+    let mut codes = Vec::new();
+    for raw in output.lines() {
+        let Some(rest) = raw.trim().strip_prefix('[') else {
+            continue;
+        };
+        let Some((code, _message)) = rest.split_once(']') else {
+            continue;
+        };
+        if valid_finding_code(code) && !codes.iter().any(|existing| existing == code) {
+            codes.push(code.to_owned());
+        }
+    }
+    codes
+}
+
+fn push_safe_action(actions: &mut Vec<SafeAction>, label: &'static str, command: String) {
+    if !actions.iter().any(|action| action.command == command) {
+        actions.push(SafeAction { label, command });
+    }
+}
+
+fn diagnostic_actions(output: &str, profile: &str) -> Vec<SafeAction> {
+    let profile = if matches!(profile, "quick" | "storage" | "boot" | "full") {
+        profile
+    } else {
+        "quick"
+    };
+    let mut actions = Vec::new();
+    let mut needs_retry = false;
+    let mut needs_support = false;
+    for code in diagnostic_finding_codes(output) {
+        let (check, suffix) = code.split_once('.').unwrap_or((code.as_str(), ""));
+        match check {
+            "integrity" => push_safe_action(
+                &mut actions,
+                "Открыть очистку пакетов",
+                "cleanup".to_owned(),
+            ),
+            "filesystem" => {
+                push_safe_action(&mut actions, "Проверить структуру ФС", "scrub".to_owned())
+            }
+            "battery" | "smart" => {
+                push_safe_action(&mut actions, "Открыть батарею и диски", "health".to_owned())
+            }
+            "boot" | "events" => {
+                push_safe_action(&mut actions, "Открыть отчёт о загрузке", "boot".to_owned())
+            }
+            "kernel" if code == "kernel.updates_available" => {
+                // Обновления ядра не устанавливаются из GUI автоматически.
+            }
+            _ => needs_retry = true,
+        }
+        let incomplete = matches!(
+            suffix,
+            "unavailable" | "partial" | "failed" | "start_failed" | "invalid_output"
+        ) || suffix.ends_with("_unavailable");
+        if incomplete {
+            needs_retry = true;
+        }
+        if code != "kernel.updates_available" {
+            needs_support = true;
+        }
+    }
+    if needs_retry {
+        push_safe_action(
+            &mut actions,
+            "Повторить диагностику",
+            format!("diagnose:{profile}"),
+        );
+    }
+    if needs_support {
+        push_safe_action(
+            &mut actions,
+            "Собрать пакет для поддержки",
+            "support".to_owned(),
+        );
+    }
+    actions
+}
+
+fn diagnostic_guidance(output: &str) -> String {
+    let codes = diagnostic_finding_codes(output);
+    let mut notes = Vec::new();
+    if codes.iter().any(|code| code == "kernel.updates_available") {
+        notes.push(
+            "Обновления ядра устанавливайте штатным способом вручную: SystemCare не устанавливает их автоматически.",
+        );
+    }
+    if codes.iter().any(|code| code == "smart.failure") {
+        notes.push("Сначала сохраните резервную копию данных: SystemCare не изменяет накопители.");
+    }
+    notes.join(" ")
+}
+
 pub fn run() -> io::Result<()> {
     if std::env::var_os("WAYLAND_DISPLAY").is_none_or(|value| value.is_empty()) {
         return Err(io::Error::other("Сеанс Wayland недоступен."));
@@ -95,6 +208,31 @@ fn window(app: &gtk::Application) {
             .child(&journal)
             .build(),
     );
+    let safe_panel = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(5)
+        .visible(false)
+        .build();
+    let safe_title = gtk::Label::builder()
+        .xalign(0.0)
+        .label("Безопасные следующие шаги")
+        .build();
+    let safe_guidance = gtk::Label::builder()
+        .xalign(0.0)
+        .wrap(true)
+        .label("")
+        .visible(false)
+        .build();
+    let safe_actions = gtk::FlowBox::builder()
+        .selection_mode(gtk::SelectionMode::None)
+        .column_spacing(6)
+        .row_spacing(6)
+        .max_children_per_line(3)
+        .build();
+    safe_panel.append(&safe_title);
+    safe_panel.append(&safe_guidance);
+    safe_panel.append(&safe_actions);
+    body.append(&safe_panel);
     let status = gtk::Label::builder().xalign(0.0).label("Готово").build();
     body.append(&status);
     window.set_child(Some(&body));
@@ -103,6 +241,9 @@ fn window(app: &gtk::Application) {
     let support_mode_for_read = support_mode.clone();
     let status_for_read = status.clone();
     let buffer_for_read = buffer.clone();
+    let safe_panel_for_read = safe_panel.clone();
+    let safe_guidance_for_read = safe_guidance.clone();
+    let safe_actions_for_read = safe_actions.clone();
     read.connect_activate(move |action, arg| {
         let Some(command) = arg.and_then(glib::Variant::str) else {
             return;
@@ -112,18 +253,31 @@ fn window(app: &gtk::Application) {
                 return;
             }
             ("diagnose", Some(profile.to_owned()))
-        } else if matches!(command, "boot" | "health" | "support") {
+        } else if matches!(command, "boot" | "health" | "support" | "cleanup" | "scrub") {
             (command, None)
         } else {
             return;
         };
         let command = command.to_owned();
+        let diagnostic_profile = diagnose_profile.clone();
         let is_support = command == "support";
         let is_diagnose = diagnose_profile.is_some();
+        let is_cleanup = command == "cleanup";
+        let is_scrub = command == "scrub";
         support_mode_for_read.set(is_support);
+        while let Some(child) = safe_actions_for_read.first_child() {
+            safe_actions_for_read.remove(&child);
+        }
+        safe_guidance_for_read.set_text("");
+        safe_guidance_for_read.set_visible(false);
+        safe_panel_for_read.set_visible(false);
         action.set_enabled(false);
         status_for_read.set_text(if is_diagnose {
             "Диагностика выполняется…"
+        } else if is_cleanup {
+            "Получаю безопасный список кандидатов…"
+        } else if is_scrub {
+            "Проверяю структуру без исправления…"
         } else {
             "Проверка выполняется…"
         });
@@ -135,6 +289,10 @@ fn window(app: &gtk::Application) {
                     process.args(["support", "export", "--output", "-"]);
                 } else if let Some(profile) = diagnose_profile {
                     process.args(["diagnose", &profile]);
+                } else if is_cleanup {
+                    process.args(["cleanup", "--candidates"]);
+                } else if is_scrub {
+                    process.args(["filesystem", "--mount", "/", "--scrub"]);
                 } else {
                     process.arg(&command);
                 }
@@ -145,6 +303,9 @@ fn window(app: &gtk::Application) {
         let action = action.clone();
         let buffer = buffer_for_read.clone();
         let status = status_for_read.clone();
+        let safe_panel = safe_panel_for_read.clone();
+        let safe_guidance = safe_guidance_for_read.clone();
+        let safe_actions = safe_actions_for_read.clone();
         glib::timeout_add_local(Duration::from_millis(80), move || {
             use std::sync::mpsc::TryRecvError;
             let result = match receive.try_recv() {
@@ -157,14 +318,40 @@ fn window(app: &gtk::Application) {
                     let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
                     text.push_str(&String::from_utf8_lossy(&output.stderr));
                     buffer.set_text(&text);
+                    if is_diagnose {
+                        let profile = diagnostic_profile.as_deref().unwrap_or("quick");
+                        let guidance = diagnostic_guidance(&text);
+                        safe_guidance.set_text(&guidance);
+                        safe_guidance.set_visible(!guidance.is_empty());
+                        for safe_action in diagnostic_actions(&text, profile) {
+                            let button = gtk::Button::with_label(safe_action.label);
+                            button.set_action_name(Some("win.read"));
+                            button.set_action_target_value(Some(&safe_action.command.to_variant()));
+                            button.set_tooltip_text(Some(
+                                "Безопасный сценарий без автоматического изменения системы",
+                            ));
+                            let child = gtk::FlowBoxChild::new();
+                            child.set_child(Some(&button));
+                            safe_actions.insert(&child, -1);
+                        }
+                        safe_panel.set_visible(
+                            !safe_actions.first_child().is_none() || !guidance.is_empty(),
+                        );
+                    }
                     status.set_text(match output.status.code() {
                         Some(0) if is_support => {
                             "Пакет поддержки готов — проверьте перед отправкой"
                         }
                         Some(0) if is_diagnose => "Диагностика завершена",
+                        Some(0) if is_cleanup => {
+                            "Кандидаты очистки показаны; удаление не выполнялось"
+                        }
+                        Some(0) if is_scrub => "Проверка структуры завершена без исправлений",
                         Some(0) => "Готово",
                         Some(1) if is_diagnose => "Диагностика завершена с замечаниями",
                         Some(3) if is_diagnose => "Диагностика выполнена частично",
+                        Some(1) if is_scrub => "Проверка структуры обнаружила замечания",
+                        Some(3) if is_scrub => "Проверка структуры выполнена частично",
                         Some(1) if !is_support => "Проверка завершилась с замечаниями",
                         _ => "Проверка завершилась с ошибкой",
                     });
@@ -424,4 +611,46 @@ fn export_support_bundle(path: &std::path::Path) -> io::Result<()> {
     } else {
         detail
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_storage_findings_to_safe_scenarios() {
+        let output = "Итог диагностики: есть замечания\n\
+            [integrity.findings] Целостность пакетов нарушена.\n\
+            [filesystem.findings] Обнаружены замечания файловой системы.\n\
+            [smart.failure] SMART сообщает о критическом состоянии.";
+        let actions = diagnostic_actions(output, "storage");
+        assert_eq!(
+            actions
+                .iter()
+                .map(|action| action.command.as_str())
+                .collect::<Vec<_>>(),
+            ["cleanup", "scrub", "health", "support"]
+        );
+        assert!(diagnostic_guidance(output).contains("резервную копию"));
+    }
+
+    #[test]
+    fn kernel_updates_are_manual_only() {
+        let output = "[kernel.updates_available] Доступны обновления ядра.";
+        assert!(diagnostic_actions(output, "boot").is_empty());
+        assert!(diagnostic_guidance(output).contains("вручную"));
+    }
+
+    #[test]
+    fn unavailable_health_check_offers_retry_and_support() {
+        let output = "[battery.unavailable] Батарея недоступна.";
+        let actions = diagnostic_actions(output, "quick");
+        assert_eq!(
+            actions
+                .iter()
+                .map(|action| action.command.as_str())
+                .collect::<Vec<_>>(),
+            ["health", "diagnose:quick", "support"]
+        );
+    }
 }

@@ -778,6 +778,110 @@ proc journalSummary {arguments output exitStatus mode} {
     return [join [lrange $lines [expr {max(0, [llength $lines] - 3)}] end] "\n"]
 }
 
+proc diagnosticFindingCodes {output} {
+    set codes {}
+    foreach raw [split $output "\n"] {
+        set line [string trim $raw]
+        if {[regexp {^\[([^]]+)\]} $line -> code] &&
+            [regexp {^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$} $code] &&
+            $code ni $codes} {
+            lappend codes $code
+        }
+    }
+    return $codes
+}
+
+proc appendDiagnosticAction {actionsVar label command} {
+    upvar 1 $actionsVar actions
+    foreach action $actions {
+        if {[lindex $action 1] eq $command} {return}
+    }
+    lappend actions [list $label $command]
+}
+
+proc diagnosticActions {arguments output} {
+    set profile [lindex $arguments 1]
+    if {$profile ni {quick storage boot full}} {set profile quick}
+    set actions {}
+    set needsRetry 0
+    set needsSupport 0
+    foreach code [diagnosticFindingCodes $output] {
+        set parts [split $code .]
+        set check [lindex $parts 0]
+        set suffix [join [lrange $parts 1 end] .]
+        switch -- $check {
+            integrity {
+                appendDiagnosticAction actions "Открыть очистку пакетов" cleanup
+            }
+            filesystem {
+                appendDiagnosticAction actions "Проверить структуру ФС" scrub
+            }
+            battery -
+            smart {
+                appendDiagnosticAction actions "Открыть батарею и диски" health
+            }
+            boot -
+            events {
+                appendDiagnosticAction actions "Открыть отчёт о загрузке" boot
+            }
+            kernel {
+                # Обновления ядра не устанавливаются из диагностики автоматически.
+                if {$code ne "kernel.updates_available"} {set needsRetry 1}
+            }
+            default {set needsRetry 1}
+        }
+        if {$suffix in {unavailable partial failed start_failed invalid_output} ||
+            [string match *_unavailable $suffix]} {
+            set needsRetry 1
+        }
+        if {$code ne "kernel.updates_available"} {set needsSupport 1}
+    }
+    if {$needsRetry} {
+        appendDiagnosticAction actions "Повторить диагностику" "diagnose:$profile"
+    }
+    if {$needsSupport} {
+        appendDiagnosticAction actions "Собрать пакет для поддержки" support
+    }
+    return $actions
+}
+
+proc diagnosticGuidance {output} {
+    set notes {}
+    foreach code [diagnosticFindingCodes $output] {
+        if {$code eq "kernel.updates_available"} {
+            lappend notes "Обновления ядра устанавливайте штатным способом вручную: SystemCare не устанавливает их автоматически."
+        } elseif {$code eq "smart.failure"} {
+            lappend notes "Сначала сохраните резервную копию данных: SystemCare не изменяет накопители."
+        }
+    }
+    return [join [lsort -unique $notes] " "]
+}
+
+proc runJournalAction {command} {
+    global activeJob status
+    if {$activeJob ne ""} {
+        set status "Дождитесь завершения текущей операции."
+        return
+    }
+    if {$command eq "cleanup"} {
+        openCleanup
+    } elseif {$command eq "scrub"} {
+        openScrub
+    } elseif {$command eq "health"} {
+        launch {health}
+    } elseif {$command eq "boot"} {
+        launch {boot}
+    } elseif {$command eq "support"} {
+        openSupport
+    } elseif {[string match "diagnose:*" $command]} {
+        set profile [string range $command 9 end]
+        if {$profile ni {quick storage boot full}} {return}
+        launch [list diagnose $profile]
+    } else {
+        set status "Безопасный сценарий недоступен."
+    }
+}
+
 proc journalSeverity {output exitStatus mode} {
     if {$mode eq "cancel"} {return warning}
     if {[string first "Итог диагностики:" $output] >= 0} {
@@ -822,7 +926,15 @@ proc renderJournalEntry {arguments output exitStatus failed {mode check}} {
     set title [journalOperationTitle $arguments $mode $output]
     set summary [journalSummary $arguments $output $exitStatus $mode]
     if {$summary eq ""} {set summary "Операция завершена."}
+    set actions [diagnosticActions $arguments $output]
+    set guidance [diagnosticGuidance $output]
     set description "$title\n$summary"
+    if {[llength $actions]} {
+        set actionLabels {}
+        foreach action $actions {lappend actionLabels [lindex $action 0]}
+        append description "\nБезопасные действия: [join $actionLabels { · }]"
+    }
+    if {$guidance ne ""} {append description "\n$guidance"}
     if {$exitStatus != 0} {append description "\nКод выхода: $exitStatus"}
 
     $report configure -state normal
@@ -831,6 +943,23 @@ proc renderJournalEntry {arguments output exitStatus failed {mode check}} {
     $report insert end "$title  ·  " [list $id head$id]
     $report insert end "[journalBadge $severity]\n" [list $id badge$id severity_$severity]
     $report insert end "$summary\n" [list $id body$id severity_$severity]
+    set actionTags {}
+    if {[llength $actions]} {
+        $report insert end "Безопасные действия:  " [list $id body$id]
+        set actionNumber 0
+        foreach action $actions {
+            if {$actionNumber > 0} {$report insert end "  ·  " [list $id body$id]}
+            lassign $action label command
+            set actionTag action${journalEntrySeq}_$actionNumber
+            lappend actionTags [list $actionTag $command]
+            $report insert end $label [list $id $actionTag]
+            incr actionNumber
+        }
+        $report insert end "\n" [list $id body$id]
+    }
+    if {$guidance ne ""} {
+        $report insert end "  $guidance\n" [list $id meta$id]
+    }
     if {$exitStatus != 0} {
         $report insert end "Код выхода: $exitStatus\n" [list $id meta$id]
     }
@@ -858,6 +987,12 @@ proc renderJournalEntry {arguments output exitStatus failed {mode check}} {
     $report tag configure $toggleTag -foreground "#17649b" -underline 1 -lmargin1 2
     $report tag configure $toggleOpenTag -elide 1
     $report tag configure $toggleClosedTag -elide 0
+    foreach actionInfo $actionTags {
+        lassign $actionInfo actionTag command
+        $report tag configure $actionTag -foreground "#17649b" -underline 1
+        $report tag bind $actionTag <Button-1> [list runJournalAction $command]
+        $report tag raise $actionTag
+    }
     $report tag configure $techTag -font JournalTechFont -foreground "#52677d" -background "#f7f9fc" \
         -lmargin1 16 -lmargin2 16 -spacing1 4 -spacing3 4 -elide 1
     $report tag bind $toggleTag <Button-1> [list toggleJournalTech $journalEntrySeq]

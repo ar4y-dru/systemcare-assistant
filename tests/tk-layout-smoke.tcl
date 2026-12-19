@@ -167,6 +167,32 @@ proc exercise {directory locale mode} {
               [string first "disk_missing: Накопитель не найден." $summary] >= 0 &&
               [string first "Рекомендация:" $summary] < 0}
     }] "Structured diagnostic summary lost findings"
+    require [send $app {
+        set storageOutput [join [list \
+            "Итог диагностики: есть замечания" \
+            {[integrity.findings] Целостность пакетов нарушена.} \
+            {[filesystem.findings] Обнаружены замечания файловой системы.} \
+            {[smart.failure] SMART сообщает о критическом состоянии.}] "\n"]
+        set storageActions [diagnosticActions {diagnose storage} $storageOutput]
+        set kernelOutput {[kernel.updates_available] доступны обновления ядра}
+        expr {[llength $storageActions] == 4 &&
+              [lindex [lindex $storageActions 0] 1] eq "cleanup" &&
+              [lindex [lindex $storageActions 1] 1] eq "scrub" &&
+              [lindex [lindex $storageActions 2] 1] eq "health" &&
+              [lindex [lindex $storageActions 3] 1] eq "support" &&
+              [llength [diagnosticActions {diagnose boot} $kernelOutput]] == 0 &&
+              [string first "вручную" [diagnosticGuidance $kernelOutput]] >= 0}
+    }] "Safe diagnostic actions were not mapped correctly"
+    set actionOutput [join [list \
+        "Итог диагностики: есть замечания" \
+        {[boot.failed_services] Обнаружены сбойные службы.}] "\n"]
+    send $app [list renderJournalEntry [list diagnose boot] $actionOutput 1 1 check]
+    set actionSequence [expr {[send $app {set ::journalEntrySeq}]}]
+    require [send $app [format {expr {
+        [string first "Безопасные действия:" [.body.report.text get 1.0 end]] >= 0 &&
+        [llength [.body.report.text tag ranges action%s_0]] == 2 &&
+        [string first "Открыть отчёт о загрузке" [.body.report.text get 1.0 end]] >= 0
+    }} $actionSequence]] "Safe actions were not rendered as journal links"
     set firstEntry [send $app {dict get [lindex $::journalEntries end] id}]
     set firstSequence [string range $firstEntry 5 end]
     require [send $app [format {expr {[.body.report.text tag cget tech%s -elide] == 1}} $firstSequence]] "Technical details are expanded by default"
