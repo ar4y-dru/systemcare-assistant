@@ -266,20 +266,25 @@ fn diagnostic_exit(result: diagnostics::Check) -> ExitCode {
         Ok(diagnostics::Outcome::Unavailable) => ExitCode::from(3),
         Err(error) => {
             eprintln!("{error}");
-            ExitCode::FAILURE
+            ExitCode::from(4)
         }
     }
 }
-fn smart(install: bool) -> io::Result<()> {
+fn smart(install: bool) -> diagnostics::Check {
     progress::report(2, "SMART · подготовка");
-    let tool = dependency("smartctl", "smartmontools", "smart", install)?
-        .ok_or_else(|| io::Error::other("SMART недоступен."))?;
+    let Some(tool) = dependency("smartctl", "smartmontools", "smart", install)? else {
+        println!("SMART недоступен: утилита smartctl не установлена.");
+        return Ok(diagnostics::Outcome::Unavailable);
+    };
     progress::report(8, "SMART · поиск накопителей");
     let scan = Command::new(&tool).arg("--scan").output()?;
     if !scan.status.success() {
-        return Err(io::Error::other(
-            String::from_utf8_lossy(&scan.stderr).into_owned(),
-        ));
+        let detail = String::from_utf8_lossy(&scan.stderr).trim().to_owned();
+        return Err(io::Error::other(if detail.is_empty() {
+            format!("Не удалось получить список накопителей ({})", scan.status)
+        } else {
+            format!("Не удалось получить список накопителей: {detail}")
+        }));
     }
     let scan = String::from_utf8_lossy(&scan.stdout);
     let devices = scan
@@ -288,11 +293,11 @@ fn smart(install: bool) -> io::Result<()> {
         .filter(|device| device.starts_with("/dev/"))
         .collect::<Vec<_>>();
     if devices.is_empty() {
-        return Err(io::Error::other(
-            "Результат SMART неполный: накопители не обнаружены.",
-        ));
+        println!("SMART не обнаружил накопителей. Результат проверки неполный.");
+        return Ok(diagnostics::Outcome::Unavailable);
     }
     let mut incomplete = false;
+    let mut failed_health = false;
     for (index, device) in devices.iter().enumerate() {
         let percent = 12 + ((index as u32 * 78) / devices.len() as u32) as u8;
         progress::report(percent, &format!("SMART {device}"));
@@ -304,7 +309,20 @@ fn smart(install: bool) -> io::Result<()> {
         if result.elevated {
             println!("Данные {device} прочитаны с правами администратора.");
         }
-        if !result.output.status.success() {
+        let assessment = smart::assess_exit(result.output.status.code());
+        let health_failure = smart::reports_health_failure(&result.output.stdout);
+        if health_failure {
+            failed_health = true;
+            if assessment != smart::ExitAssessment::Findings {
+                eprintln!("SMART сообщает о критическом состоянии накопителя {device}.");
+            }
+        }
+        if assessment == smart::ExitAssessment::Findings {
+            failed_health = true;
+            eprintln!(
+                "SMART сообщает о критическом состоянии или тревожной истории накопителя {device}."
+            );
+        } else if assessment == smart::ExitAssessment::Incomplete {
             incomplete = true;
             if privilege::permission_denied(&result.output.stdout, &result.output.stderr) {
                 eprintln!(
@@ -325,13 +343,18 @@ fn smart(install: bool) -> io::Result<()> {
             }
         }
     }
+    if failed_health {
+        println!("SMART обнаружил критическое состояние или тревожную историю накопителя.");
+        progress::report(100, "SMART завершён с замечаниями");
+        return Ok(diagnostics::Outcome::Findings);
+    }
     if incomplete {
-        return Err(io::Error::other(
-            "Результат SMART неполный или накопители недоступны.",
-        ));
+        println!("Результат SMART неполный или часть накопителей недоступна.");
+        progress::report(100, "SMART завершён частично");
+        return Ok(diagnostics::Outcome::Unavailable);
     }
     progress::report(100, "SMART завершён");
-    Ok(())
+    Ok(diagnostics::Outcome::Complete)
 }
 
 fn gui() -> io::Result<()> {
@@ -439,8 +462,8 @@ fn main() -> ExitCode {
         ["cleanup", rest @ ..] => cleanup::run(rest),
         ["events"] => events("24"),
         ["events", hours @ ("24" | "48" | "72")] => events(hours),
-        ["smart"] => smart(false),
-        ["smart", "--install"] => smart(true),
+        ["smart"] => return diagnostic_exit(smart(false)),
+        ["smart", "--install"] => return diagnostic_exit(smart(true)),
         ["check"] => {
             progress::report(3, "Быстрая проверка · подготовка");
             println!(
@@ -474,5 +497,16 @@ fn main() -> ExitCode {
         ExitCode::FAILURE
     } else {
         ExitCode::SUCCESS
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diagnostic_execution_error_has_distinct_exit_code() {
+        let code = diagnostic_exit(Err(io::Error::other("diagnostic failed")));
+        assert_eq!(code, ExitCode::from(4));
     }
 }

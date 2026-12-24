@@ -28,6 +28,24 @@ fn print_integrity_records(heading: &str, records: &[&str]) {
     }
 }
 
+fn integrity_path(line: &str) -> &str {
+    line.find('/').map_or(line, |index| &line[index..])
+}
+
+fn print_integrity_category(heading: &str, description: &str, records: &[&str]) {
+    const LIMIT: usize = 80;
+    if records.is_empty() {
+        return;
+    }
+    println!("\n{heading}: {}", records.len());
+    for line in records.iter().take(LIMIT) {
+        println!("  {description} — {}", integrity_path(line));
+    }
+    if records.len() > LIMIT {
+        println!("Показаны первые {LIMIT} из {} записей.", records.len());
+    }
+}
+
 #[derive(Default)]
 struct PacmanIntegrity<'a> {
     backups: Vec<&'a str>,
@@ -154,17 +172,95 @@ fn integrity_needs_elevation(stdout: &[u8], stderr: &[u8]) -> bool {
     .any(|needle| text.contains(needle))
 }
 
-fn dpkg_unverified(line: &str) -> bool {
-    let mut fields = line.split_whitespace();
-    let Some(result) = fields.next() else {
-        return false;
-    };
-    if result == "missing" {
-        return line.ends_with(" (Permission denied)")
-            || line.ends_with(" (Operation not permitted)");
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum IntegrityCategory {
+    ContentChanged,
+    Missing,
+    MetadataChanged,
+    Config,
+    Unverified,
+}
+
+fn integrity_category(line: &str, kind: &str) -> Option<IntegrityCategory> {
+    let line = line.trim();
+    if line.is_empty() {
+        return None;
     }
-    // dpkg emits an all-unknown result when it cannot read a file for hashing.
-    result.len() == 9 && result.bytes().all(|byte| matches!(byte, b'?' | b'.'))
+    if kind == "dpkg" {
+        let mut fields = line.split_whitespace();
+        let result = fields.next()?;
+        if result == "missing" {
+            let config = fields.clone().next() == Some("c");
+            if line.ends_with("(Permission denied)") || line.ends_with("(Operation not permitted)")
+            {
+                return Some(IntegrityCategory::Unverified);
+            }
+            return Some(if config {
+                IntegrityCategory::Config
+            } else {
+                IntegrityCategory::Missing
+            });
+        }
+        if result.len() != 9 {
+            return None;
+        }
+        let mut flags = ['.'; 9];
+        for (slot, ch) in flags.iter_mut().zip(result.chars()) {
+            *slot = ch;
+        }
+        if flags.iter().all(|flag| matches!(flag, '?' | '.')) {
+            return Some(IntegrityCategory::Unverified);
+        }
+        let config = fields.next() == Some("c");
+        if config {
+            return Some(IntegrityCategory::Config);
+        }
+        if flags[0] == 'S' || flags[2] == '5' || flags[2] == 'U' {
+            return Some(IntegrityCategory::ContentChanged);
+        }
+        if flags.iter().any(|flag| !matches!(flag, '?' | '.')) {
+            return Some(IntegrityCategory::MetadataChanged);
+        }
+        return Some(IntegrityCategory::Unverified);
+    }
+    if kind == "rpm" {
+        let mut fields = line.split_whitespace();
+        let flags = fields.next()?;
+        if flags == "missing" {
+            let lower = line.to_ascii_lowercase();
+            if lower.contains("permission denied") || lower.contains("operation not permitted") {
+                return Some(IntegrityCategory::Unverified);
+            }
+            return Some(IntegrityCategory::Missing);
+        }
+        if flags.len() < 9 {
+            return None;
+        }
+        let config = fields.clone().next() == Some("c");
+        if config {
+            return Some(IntegrityCategory::Config);
+        }
+        let mut values = ['.'; 9];
+        for (slot, ch) in values.iter_mut().zip(flags.chars()) {
+            *slot = ch;
+        }
+        if values.iter().all(|flag| matches!(flag, '?' | '.')) {
+            return Some(IntegrityCategory::Unverified);
+        }
+        if values[0] == 'S' || values[2] == '5' || values[2] == 'U' {
+            return Some(IntegrityCategory::ContentChanged);
+        }
+        if values.iter().any(|flag| !matches!(flag, '?' | '.')) {
+            return Some(IntegrityCategory::MetadataChanged);
+        }
+        return Some(IntegrityCategory::Unverified);
+    }
+    None
+}
+
+#[cfg(test)]
+fn dpkg_unverified(line: &str) -> bool {
+    integrity_category(line, "dpkg") == Some(IntegrityCategory::Unverified)
 }
 
 pub fn integrity(package: Option<&str>) -> Check {
@@ -252,17 +348,45 @@ pub fn integrity(package: Option<&str>) -> Check {
     if name == "pacman" {
         return check_pacman(&stdout, &stderr, output.status);
     }
-    let (unverified, findings): (Vec<_>, Vec<_>) = stdout
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .filter(|line| name != "apk" || !matches!(line.trim(), "m dev/shm/" | "m sys/" | "m proc/"))
-        .partition(|line| name == "dpkg" && dpkg_unverified(line));
-    let is_config =
-        |line: &&str| matches!(name, "dpkg" | "rpm") && line.split_whitespace().nth(1) == Some("c");
-    let (configs, files): (Vec<_>, Vec<_>) = findings.iter().copied().partition(is_config);
-    for (heading, records) in [("Файлы пакетов", files), ("Файлы конфигурации", configs)]
-    {
-        print_integrity_records(heading, &records);
+    let mut unverified = Vec::new();
+    let mut content = Vec::new();
+    let mut missing = Vec::new();
+    let mut metadata = Vec::new();
+    let mut configs = Vec::new();
+    let mut other = Vec::new();
+    for line in stdout.lines().filter(|line| !line.trim().is_empty()) {
+        if name == "apk" && matches!(line.trim(), "m dev/shm/" | "m sys/" | "m proc/") {
+            continue;
+        }
+        match integrity_category(line, name) {
+            Some(IntegrityCategory::Unverified) => unverified.push(line),
+            Some(IntegrityCategory::ContentChanged) => content.push(line),
+            Some(IntegrityCategory::Missing) => missing.push(line),
+            Some(IntegrityCategory::MetadataChanged) => metadata.push(line),
+            Some(IntegrityCategory::Config) => configs.push(line),
+            None => other.push(line),
+        }
+    }
+    for (heading, description, records) in [
+        (
+            "Изменено содержимое или хеш файлов",
+            "содержимое изменено",
+            content.as_slice(),
+        ),
+        ("Файлы отсутствуют", "файл отсутствует", missing.as_slice()),
+        (
+            "Изменены права, владелец, группа или тип",
+            "изменены метаданные",
+            metadata.as_slice(),
+        ),
+        (
+            "Локально изменённые файлы конфигурации (справочно)",
+            "локально изменён файл конфигурации",
+            configs.as_slice(),
+        ),
+        ("Прочие записи проверки", "прочая запись", other.as_slice()),
+    ] {
+        print_integrity_category(heading, description, records);
     }
     let unavailable: Vec<_> = unverified
         .iter()
@@ -271,12 +395,21 @@ pub fn integrity(package: Option<&str>) -> Check {
                 .map_or(*line, |(_, details)| details.trim_start())
         })
         .collect();
-    print_integrity_records("Не удалось проверить", &unavailable);
+    print_integrity_category(
+        "Проверка не выполнена",
+        "проверка не выполнена",
+        &unavailable,
+    );
     for line in stderr.lines().take(30) {
         eprintln!("{line}");
     }
+    let findings = !content.is_empty()
+        || !missing.is_empty()
+        || !metadata.is_empty()
+        || !configs.is_empty()
+        || !other.is_empty();
     if !output.status.success()
-        && (findings.is_empty() && unverified.is_empty() || output.status.code() != Some(1))
+        && ((!findings && unverified.is_empty()) || output.status.code() != Some(1))
     {
         return Err(io::Error::other(format!(
             "Проверка не завершилась ({})",
@@ -291,11 +424,19 @@ pub fn integrity(package: Option<&str>) -> Check {
         println!("Часть данных недоступна. Итог проверки неполный.");
         return Ok(Outcome::Unavailable);
     }
-    if findings.is_empty() {
+    if !findings {
         println!("В доступных сведениях отклонений не найдено.");
         Ok(Outcome::Complete)
     } else {
-        println!("Записей об отклонениях: {}. Среди них могут быть локальные настройки или файлы, исключённые из образа.", findings.len());
+        println!(
+            "Записей об отклонениях: {} (содержимое: {}, отсутствуют: {}, метаданные: {}, конфигурация: {}, прочие: {}).",
+            content.len() + missing.len() + metadata.len() + configs.len() + other.len(),
+            content.len(),
+            missing.len(),
+            metadata.len(),
+            configs.len(),
+            other.len()
+        );
         Ok(Outcome::Findings)
     }
 }
@@ -318,6 +459,47 @@ fn dpkg_distinguishes_unverified_paths_from_findings() {
         "?M???????   /usr/bin/wrong-type",
     ] {
         assert!(!dpkg_unverified(line), "{line}");
+    }
+}
+
+#[cfg(test)]
+mod integrity_tests {
+    use super::*;
+
+    #[test]
+    fn categories_cover_dpkg_and_rpm_records() {
+        assert_eq!(
+            integrity_category("??5??????   /usr/bin/changed", "dpkg"),
+            Some(IntegrityCategory::ContentChanged)
+        );
+        assert_eq!(
+            integrity_category("missing     /opt/manual", "dpkg"),
+            Some(IntegrityCategory::Missing)
+        );
+        assert_eq!(
+            integrity_category("?M???????   /usr/bin/wrong-type", "dpkg"),
+            Some(IntegrityCategory::MetadataChanged)
+        );
+        assert_eq!(
+            integrity_category("??5?????? c /etc/changed.conf", "dpkg"),
+            Some(IntegrityCategory::Config)
+        );
+        assert_eq!(
+            integrity_category("missing   c /etc/private.conf (Permission denied)", "dpkg"),
+            Some(IntegrityCategory::Unverified)
+        );
+        assert_eq!(
+            integrity_category("S.5....T.  c /etc/changed.conf", "rpm"),
+            Some(IntegrityCategory::Config)
+        );
+        assert_eq!(
+            integrity_category("S.5....T.    /usr/bin/changed", "rpm"),
+            Some(IntegrityCategory::ContentChanged)
+        );
+        assert_eq!(
+            integrity_category("missing     /usr/lib/missing", "rpm"),
+            Some(IntegrityCategory::Missing)
+        );
     }
 }
 
@@ -384,7 +566,9 @@ pub fn filesystem_at(target: &std::path::Path, scrub: bool, install: bool) -> Ch
                 "Не удалось прочитать данные о свободном месте.",
             ));
         }
-        println!("Проверены тип, параметры монтирования и свободное место. Проверка структуры запускается отдельно через filesystem --scrub.");
+        println!(
+            "Проверены только метаданные точки монтирования и свободное место. Структура файловой системы не проверялась; для неё нужна отдельная проверка filesystem --scrub (для некоторых ФС — офлайн из среды восстановления)."
+        );
         return Ok(Outcome::Complete);
     }
 
@@ -619,7 +803,12 @@ pub fn memory(install: bool) -> Check {
     let Some(tool) = dependency("memtester", "memtester", "memory", install)? else {
         return Ok(Outcome::Unavailable);
     };
-    println!("Проверка выделяемой памяти: {size} МиБ, один проход.");
+    println!(
+        "Короткий smoke-тест memtester: {size} МиБ, один проход. Это проверка доступной выделяемой области, а не полная аппаратная диагностика ОЗУ."
+    );
+    println!(
+        "Для полной проверки памяти используйте memtest86+ с загрузочного носителя и несколько проходов."
+    );
     progress::report(35, &format!("Оперативная память · {size} МиБ"));
     let output = Command::new(tool)
         .args([format!("{size}M"), "1".into()])
@@ -647,7 +836,7 @@ pub fn memory(install: bool) -> Check {
         )));
     }
     if !stdout.contains("mlock ...locked.") {
-        println!("Область памяти не удалось закрепить в ОЗУ. Результат ограничен выделенной областью и может включать подкачку.");
+        println!("Область памяти не удалось закрепить в ОЗУ (mlock/RLIMIT_MEMLOCK). Результат ограничен выделенной областью и может включать подкачку.");
         return Ok(Outcome::Unavailable);
     }
     Ok(Outcome::Complete)
@@ -667,7 +856,7 @@ fn structured_check(
                 format!("{id}.findings"),
                 Severity::Warning,
                 id,
-                "Проверка обнаружила замечания.",
+                "Проверка обнаружила замечания. Подробности доступны в выводе этапа.",
             )
             .with_recommendation("Изучите подробности этапа и выполните рекомендации диагностики.")],
         ),
@@ -683,16 +872,21 @@ fn structured_check(
                 "Проверьте права доступа, оборудование и установленные зависимости, затем повторите проверку.",
             )],
         ),
-        Err(error) => (
-            Status::Partial,
-            vec![Finding::new(
-                format!("{id}.failed"),
-                Severity::Error,
-                id,
-                format!("Этап не завершён: {error}"),
+        Err(error) => {
+            println!("Ошибка этапа: {error}");
+            (
+                Status::Error,
+                vec![Finding::new(
+                    format!("{id}.failed"),
+                    Severity::Error,
+                    id,
+                    format!("Этап не завершён: {error}"),
+                )
+                .with_recommendation(
+                    "Просмотрите сообщение об ошибке и повторите диагностику после устранения причины.",
+                )],
             )
-            .with_recommendation("Просмотрите сообщение об ошибке и повторите диагностику после устранения причины.")],
-        ),
+        }
     };
     CheckResult {
         id: id.to_owned(),
@@ -743,7 +937,7 @@ pub fn full() -> Check {
             super::kernel::check().map(|()| Outcome::Complete)
         }),
         ("smart", "SMART накопителей", || {
-            super::smart(false).map(|()| Outcome::Complete)
+            super::smart(false)
         }),
     ];
     let mut findings = false;
@@ -772,7 +966,7 @@ pub fn full() -> Check {
             Err(error) => {
                 println!("{error}");
                 incomplete = true;
-                "этап не завершён"
+                "ошибка этапа"
             }
         };
         structured_checks.push(structured_check(id, label, duration_ms, &check_result));
@@ -802,8 +996,11 @@ pub fn full() -> Check {
         let issues = summary
             .iter()
             .filter_map(|(label, result)| {
-                matches!(*result, "есть замечания" | "этап не завершён")
-                    .then_some(format!("{label}: {result}"))
+                matches!(
+                    *result,
+                    "есть замечания" | "недоступно или выполнено частично" | "ошибка этапа"
+                )
+                .then_some(format!("{label}: {result}"))
             })
             .collect::<Vec<_>>();
         println!("@systemcare:stages:{}", serde_json::json!(issues));
@@ -835,6 +1032,14 @@ mod pacman_integrity_tests {
 
     fn exited(code: i32) -> ExitStatus {
         ExitStatus::from_raw(code << 8)
+    }
+
+    #[test]
+    fn structured_check_preserves_error_status_and_detail() {
+        let result = Err(io::Error::other("boom"));
+        let check = structured_check("sample", "Пример", 1, &result);
+        assert_eq!(check.status, Status::Error);
+        assert!(check.findings[0].message.contains("boom"));
     }
 
     #[test]
