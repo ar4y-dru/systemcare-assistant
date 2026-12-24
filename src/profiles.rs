@@ -1,4 +1,5 @@
 use crate::result::{CheckResult, DiagnosticReport, Evidence, Finding, Severity, Status};
+use crate::smart::{self, CommandAssessment};
 use crate::write_json;
 use std::process::{Command, ExitCode, Stdio};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -94,14 +95,45 @@ fn profile_steps(profile: &str) -> Option<Vec<StepSpec>> {
         "quick" => Some(QUICK_STEPS.to_vec()),
         "storage" => Some(STORAGE_STEPS.to_vec()),
         "boot" => Some(BOOT_STEPS.to_vec()),
-        "full" => {
-            let mut steps = Vec::new();
-            steps.extend_from_slice(QUICK_STEPS);
-            steps.extend_from_slice(STORAGE_STEPS);
-            steps.extend_from_slice(BOOT_STEPS);
-            steps.push(MEMORY_STEP);
-            Some(steps)
-        }
+        "full" => Some(vec![
+            StepSpec {
+                id: "integrity",
+                label: "Целостность пакетов",
+                args: &["integrity"],
+                mode: Mode::Diagnostic,
+            },
+            StepSpec {
+                id: "filesystem",
+                label: "Файловая система",
+                args: &["filesystem"],
+                mode: Mode::Diagnostic,
+            },
+            MEMORY_STEP,
+            StepSpec {
+                id: "battery",
+                label: "Батарея",
+                args: &["battery"],
+                mode: Mode::Battery,
+            },
+            StepSpec {
+                id: "events",
+                label: "События ядра",
+                args: &["events", "24"],
+                mode: Mode::Events,
+            },
+            StepSpec {
+                id: "kernel",
+                label: "Обновления ядра",
+                args: &["kernel"],
+                mode: Mode::Kernel,
+            },
+            StepSpec {
+                id: "smart",
+                label: "SMART накопителей",
+                args: &["smart"],
+                mode: Mode::Smart,
+            },
+        ]),
         _ => None,
     }
 }
@@ -156,15 +188,6 @@ fn event_lines(stdout: &str) -> usize {
                 && !line.starts_with("@systemcare:")
         })
         .count()
-}
-
-fn smart_failed(stdout: &str) -> bool {
-    let lower = stdout.to_ascii_lowercase();
-    lower.contains("overall-health self-assessment test result: failed")
-        || stdout.lines().any(|line| {
-            let compact = line.replace(' ', "");
-            compact.contains("\"critical_warning\":") && !compact.contains("\"critical_warning\":0")
-        })
 }
 
 fn classify(spec: &StepSpec, output: &MeasuredOutput) -> (Status, Vec<Finding>) {
@@ -295,8 +318,34 @@ fn classify(spec: &StepSpec, output: &MeasuredOutput) -> (Status, Vec<Finding>) 
             }
         }
         Mode::Smart => {
-            if output.exit_code != Some(0) {
+            let command = smart::assess_command_exit(output.exit_code);
+            if command == CommandAssessment::Error {
                 return (
+                    Status::Error,
+                    vec![code_finding(
+                        spec,
+                        "failed",
+                        Severity::Error,
+                        format!("SMART завершился с ошибкой: {detail}"),
+                        "Просмотрите технический вывод, проверьте smartctl и повторите проверку.",
+                    )],
+                );
+            }
+            if command == CommandAssessment::Findings
+                || smart::reports_health_failure(&output.stdout)
+            {
+                (
+                    Status::Findings,
+                    vec![code_finding(
+                        spec,
+                        "failure",
+                        Severity::Error,
+                        "SMART сообщает о критическом состоянии накопителя или его истории.",
+                        "Срочно сохраните резервную копию данных и проверьте состояние накопителя.",
+                    )],
+                )
+            } else if command == CommandAssessment::Incomplete {
+                (
                     Status::Partial,
                     vec![code_finding(
                         spec,
@@ -304,18 +353,6 @@ fn classify(spec: &StepSpec, output: &MeasuredOutput) -> (Status, Vec<Finding>) 
                         Severity::Warning,
                         format!("SMART прочитан не полностью: {detail}"),
                         "Повторите проверку с правами администратора и убедитесь, что накопители не находятся в спящем режиме.",
-                    )],
-                );
-            }
-            if smart_failed(&stdout) {
-                (
-                    Status::Findings,
-                    vec![code_finding(
-                        spec,
-                        "failure",
-                        Severity::Error,
-                        "SMART сообщает о критическом состоянии накопителя.",
-                        "Срочно сохраните резервную копию данных и проверьте состояние накопителя.",
                     )],
                 )
             } else {
@@ -588,6 +625,52 @@ mod tests {
             assert_eq!(ids.len(), steps.len(), "{profile}");
         }
         assert!(profile_steps("unknown").is_none());
+    }
+
+    #[test]
+    fn full_profile_matches_direct_full_order() {
+        let ids = profile_steps("full")
+            .unwrap()
+            .into_iter()
+            .map(|step| step.id)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            ids,
+            [
+                "integrity",
+                "filesystem",
+                "memory",
+                "battery",
+                "events",
+                "kernel",
+                "smart"
+            ]
+        );
+    }
+
+    #[test]
+    fn smart_wrapper_exit_codes_and_json_health_are_classified() {
+        let spec = StepSpec {
+            id: "smart",
+            label: "SMART",
+            args: &[],
+            mode: Mode::Smart,
+        };
+        let (status, findings) = classify(&spec, &output("", "", 1));
+        assert_eq!(status, Status::Findings);
+        assert_eq!(findings[0].code, "smart.failure");
+        let (status, findings) = classify(&spec, &output("", "", 3));
+        assert_eq!(status, Status::Partial);
+        assert_eq!(findings[0].code, "smart.unavailable");
+        let (status, findings) = classify(&spec, &output("", "boom", 4));
+        assert_eq!(status, Status::Error);
+        assert_eq!(findings[0].code, "smart.failed");
+        let (status, _) = classify(&spec, &output("", "", 0));
+        assert_eq!(status, Status::Complete);
+        let json = r#"{"smart_status":{"passed":false}}"#;
+        let (status, findings) = classify(&spec, &output(json, "", 0));
+        assert_eq!(status, Status::Findings);
+        assert_eq!(findings[0].code, "smart.failure");
     }
 
     #[test]

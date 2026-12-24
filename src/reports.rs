@@ -185,11 +185,13 @@ pub fn record_full(scheduled: bool) -> io::Result<ExitCode> {
             .checks
             .iter()
             .filter(|check| {
-                matches!(check.status, Status::Findings | Status::Error)
-                    || check
-                        .findings
-                        .iter()
-                        .any(|finding| finding.severity == Severity::Error)
+                matches!(
+                    check.status,
+                    Status::Findings | Status::Partial | Status::Error
+                ) || check
+                    .findings
+                    .iter()
+                    .any(|finding| finding.severity == Severity::Error)
             })
             .flat_map(|check| {
                 check

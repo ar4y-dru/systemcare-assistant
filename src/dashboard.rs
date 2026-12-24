@@ -455,6 +455,9 @@ fn disk_metrics(data: &Value) -> Map<String, Value> {
             }
         }
     }
+    if let Some(passed) = data["smart_status"]["passed"].as_bool() {
+        metrics.insert("smart_passed".into(), json!(passed));
+    }
     metrics
 }
 
@@ -673,6 +676,18 @@ fn health_alerts(devices: &[Value], thresholds: &HealthConfig) -> Vec<HealthAler
         let Some(metrics) = device["metrics"].as_object() else {
             continue;
         };
+
+        if kind == "disk" && metrics.get("smart_passed") == Some(&Value::Bool(false)) {
+            alerts.push(health_alert(
+                device,
+                "disk.smart_failed",
+                "error",
+                "smart_passed",
+                0,
+                1,
+                format!("Накопитель {name}: SMART сообщает о критическом состоянии."),
+            ));
+        }
 
         if kind == "battery" {
             if thresholds.battery_health_percent > 0 {
@@ -1458,6 +1473,27 @@ mod tests {
     }
 
     #[test]
+    fn smart_health_failure_always_creates_an_alert() {
+        let disabled = HealthConfig {
+            battery_health_percent: 0,
+            battery_cycle_count: 0,
+            disk_wear_percent: 0,
+            disk_temperature_c: 0,
+            media_errors: 0,
+            sector_errors: 0,
+        };
+        let devices = [json!({
+            "kind": "disk",
+            "name": "/dev/sda",
+            "identity": ["disk", "serial"],
+            "metrics": {"smart_passed": false}
+        })];
+        let alerts = health_alerts(&devices, &disabled);
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].value["code"], "disk.smart_failed");
+    }
+
+    #[test]
     fn accepts_known_smart_counters_without_mixing_vendor_attributes() {
         let source = json!({
             "nvme_smart_health_information_log": {"media_errors":8},
@@ -1470,5 +1506,7 @@ mod tests {
         assert_eq!(metrics["media_errors"], 8);
         assert_eq!(metrics["reallocated_sectors"], 4);
         assert!(!metrics.contains_key("pending_sectors"));
+        let healthy = json!({"smart_status": {"passed": true}});
+        assert_eq!(disk_metrics(&healthy)["smart_passed"], true);
     }
 }
