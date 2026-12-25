@@ -42,6 +42,15 @@ fn diagnostic_finding_codes(output: &str) -> Vec<String> {
     codes
 }
 
+fn absent_battery_reported(output: &str) -> bool {
+    output.lines().any(|raw| {
+        let line = raw.trim();
+        line.starts_with("[battery.unavailable]")
+            && (line.contains("Батарея в системе не обнаружена")
+                || line.contains("Батарея не обнаружена"))
+    })
+}
+
 fn push_safe_action(actions: &mut Vec<SafeAction>, label: &'static str, command: String) {
     if !actions.iter().any(|action| action.command == command) {
         actions.push(SafeAction { label, command });
@@ -58,14 +67,15 @@ fn diagnostic_actions(output: &str, profile: &str) -> Vec<SafeAction> {
     let mut needs_retry = false;
     let mut needs_support = false;
     for code in diagnostic_finding_codes(output) {
+        if code == "battery.unavailable" && absent_battery_reported(output) {
+            continue;
+        }
         let (check, suffix) = code.split_once('.').unwrap_or((code.as_str(), ""));
         match check {
-            "integrity" => push_safe_action(
-                &mut actions,
-                "Открыть очистку пакетов",
-                "cleanup".to_owned(),
-            ),
-            "filesystem" => {
+            "integrity" => {
+                // Целостность пакетов не исправляется очисткой пакетов.
+            }
+            "filesystem" if suffix == "findings" => {
                 push_safe_action(&mut actions, "Проверить структуру ФС", "scrub".to_owned())
             }
             "battery" | "smart" => {
@@ -629,7 +639,7 @@ mod tests {
                 .iter()
                 .map(|action| action.command.as_str())
                 .collect::<Vec<_>>(),
-            ["cleanup", "scrub", "health", "support"]
+            ["scrub", "health", "support"]
         );
         assert!(diagnostic_guidance(output).contains("резервную копию"));
     }
@@ -651,6 +661,32 @@ mod tests {
                 .map(|action| action.command.as_str())
                 .collect::<Vec<_>>(),
             ["health", "diagnose:quick", "support"]
+        );
+    }
+
+    #[test]
+    fn absent_battery_is_informational_without_actions() {
+        let output = "[battery.unavailable] Батарея в системе не обнаружена.";
+        assert!(diagnostic_actions(output, "quick").is_empty());
+    }
+
+    #[test]
+    fn partial_filesystem_and_integrity_do_not_offer_mutating_actions() {
+        let filesystem = "[filesystem.partial] Часть данных файловой системы недоступна.";
+        assert_eq!(
+            diagnostic_actions(filesystem, "storage")
+                .iter()
+                .map(|action| action.command.as_str())
+                .collect::<Vec<_>>(),
+            ["diagnose:storage", "support"]
+        );
+        let integrity = "[integrity.findings] Целостность пакетов нарушена.";
+        assert_eq!(
+            diagnostic_actions(integrity, "storage")
+                .iter()
+                .map(|action| action.command.as_str())
+                .collect::<Vec<_>>(),
+            ["support"]
         );
     }
 }
