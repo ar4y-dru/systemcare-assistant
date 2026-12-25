@@ -922,13 +922,7 @@ pub fn full() -> Check {
             memory(false)
         }),
         ("battery", "Батарея", || {
-            super::battery_status().map(|found| {
-                if found {
-                    Outcome::Complete
-                } else {
-                    Outcome::Unavailable
-                }
-            })
+            super::battery_status().map(|_| Outcome::Complete)
         }),
         ("events", "События ядра", || {
             super::events("24").map(|()| Outcome::Complete)

@@ -175,11 +175,25 @@ proc exercise {directory locale mode} {
             {[smart.failure] SMART сообщает о критическом состоянии.}] "\n"]
         set storageActions [diagnosticActions {diagnose storage} $storageOutput]
         set kernelOutput {[kernel.updates_available] доступны обновления ядра}
-        expr {[llength $storageActions] == 4 &&
-              [lindex [lindex $storageActions 0] 1] eq "cleanup" &&
-              [lindex [lindex $storageActions 1] 1] eq "scrub" &&
-              [lindex [lindex $storageActions 2] 1] eq "health" &&
-              [lindex [lindex $storageActions 3] 1] eq "support" &&
+        set integrityActions [diagnosticActions {diagnose storage} \
+            {[integrity.findings] Целостность пакетов нарушена.}]
+        set filesystemActions [diagnosticActions {diagnose storage} \
+            {[filesystem.partial] Часть данных файловой системы недоступна.}]
+        set absentBattery {[battery.unavailable] Батарея в системе не обнаружена.}
+        set absentBatteryActions [diagnosticActions {diagnose quick} $absentBattery]
+        set absentBatterySummary [journalSummary {diagnose quick} \
+            "Итог диагностики: выполнено\n$absentBattery" 0 check]
+        expr {[llength $storageActions] == 3 &&
+              [lindex [lindex $storageActions 0] 1] eq "scrub" &&
+              [lindex [lindex $storageActions 1] 1] eq "health" &&
+              [lindex [lindex $storageActions 2] 1] eq "support" &&
+              [llength $integrityActions] == 1 &&
+              [lindex [lindex $integrityActions 0] 1] eq "support" &&
+              [llength $filesystemActions] == 2 &&
+              [lindex [lindex $filesystemActions 0] 1] eq "diagnose:storage" &&
+              [lindex [lindex $filesystemActions 1] 1] eq "support" &&
+              [llength $absentBatteryActions] == 0 &&
+              [string first "Замечания:" $absentBatterySummary] < 0 &&
               [llength [diagnosticActions {diagnose boot} $kernelOutput]] == 0 &&
               [string first "вручную" [diagnosticGuidance $kernelOutput]] >= 0}
     }] "Safe diagnostic actions were not mapped correctly"

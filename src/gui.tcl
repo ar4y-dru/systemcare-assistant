@@ -699,6 +699,19 @@ proc journalSmartSummary {output} {
     return "SMART не смог прочитать данные накопителя. Подробности доступны ниже."
 }
 
+proc absentBatteryLine {line} {
+    if {[string first {[battery.unavailable]} $line] != 0} {return 0}
+    return [expr {[string first "Батарея в системе не обнаружена" $line] >= 0 ||
+                  [string first "Батарея не обнаружена" $line] >= 0}]
+}
+
+proc absentBatteryReported {output} {
+    foreach raw [split $output "\n"] {
+        if {[absentBatteryLine [string trim $raw]]} {return 1}
+    }
+    return 0
+}
+
 proc journalSummary {arguments output exitStatus mode} {
     if {$mode eq "cancel"} {return "Операция отменена пользователем. Неполный результат сохранён в журнале."}
     set operation [lindex $arguments 0]
@@ -715,6 +728,7 @@ proc journalSummary {arguments output exitStatus mode} {
                 }
                 if {[string match "Проверок:*" $line]} {set counts $line}
                 if {[regexp {^\[([^]]+)\] (.+)$} $line -> code message]} {
+                    if {[absentBatteryLine $line]} {continue}
                     set detail [string trim $message]
                     if {$detail ne "" && [llength $findings] < 3} {
                         lappend findings "$code: $detail"
@@ -806,15 +820,18 @@ proc diagnosticActions {arguments output} {
     set needsRetry 0
     set needsSupport 0
     foreach code [diagnosticFindingCodes $output] {
+        if {$code eq "battery.unavailable" && [absentBatteryReported $output]} {continue}
         set parts [split $code .]
         set check [lindex $parts 0]
         set suffix [join [lrange $parts 1 end] .]
         switch -- $check {
             integrity {
-                appendDiagnosticAction actions "Открыть очистку пакетов" cleanup
+                # Целостность пакетов не исправляется очисткой пакетов.
             }
             filesystem {
-                appendDiagnosticAction actions "Проверить структуру ФС" scrub
+                if {$suffix eq "findings"} {
+                    appendDiagnosticAction actions "Проверить структуру ФС" scrub
+                }
             }
             battery -
             smart {

@@ -612,6 +612,7 @@ pub fn finish_cancelled(id: &str) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::result::{CheckResult, Evidence, Finding};
 
     fn fixture(name: &str) -> (PathBuf, PathBuf) {
         let root = env::temp_dir().join(format!(
@@ -631,8 +632,28 @@ mod tests {
     fn metadata_tail_preserves_structured_diagnostic_report() {
         let (root, reports) = fixture("structured");
         let id = "1700000000000-42";
+        let finding = Finding::new(
+            "sample.findings",
+            Severity::Warning,
+            "sample",
+            "Найдено расхождение.",
+        )
+        .with_recommendation("Проверьте подробности.");
+        let check = CheckResult {
+            id: "sample".into(),
+            label: "Пример".into(),
+            status: Status::Findings,
+            exit_code: Some(1),
+            duration_ms: 7,
+            findings: vec![finding],
+            evidence: Some(Evidence {
+                stdout: "подробный вывод".into(),
+                stderr: String::new(),
+                truncated: false,
+            }),
+        };
         let diagnostic =
-            DiagnosticReport::new(id.into(), "full", 1_700_000_000_000, 25, Vec::new());
+            DiagnosticReport::new(id.into(), "full", 1_700_000_000_000, 25, vec![check]);
         let metadata = json!({
             "origin": "manual",
             "status": "partial",
@@ -649,7 +670,25 @@ mod tests {
         assert_eq!(loaded["status"], "partial");
         assert_eq!(loaded["diagnostic_report"]["schema_version"], 1);
         assert_eq!(loaded["diagnostic_report"]["profile"], "full");
-        assert_eq!(loaded["diagnostic_report"]["status"], "complete");
+        assert_eq!(loaded["diagnostic_report"]["status"], "findings");
+        assert_eq!(loaded["diagnostic_report"]["summary"]["findings"], 1);
+        assert_eq!(loaded["diagnostic_report"]["checks"][0]["id"], "sample");
+        assert_eq!(
+            loaded["diagnostic_report"]["checks"][0]["findings"][0]["code"],
+            "sample.findings"
+        );
+        assert_eq!(
+            loaded["diagnostic_report"]["checks"][0]["findings"][0]["message"],
+            "Найдено расхождение."
+        );
+        assert_eq!(
+            loaded["diagnostic_report"]["checks"][0]["findings"][0]["recommendation"],
+            "Проверьте подробности."
+        );
+        assert_eq!(
+            loaded["diagnostic_report"]["checks"][0]["evidence"]["stdout"],
+            "подробный вывод"
+        );
         fs::remove_dir_all(root).unwrap();
     }
 

@@ -247,7 +247,7 @@ fn classify(spec: &StepSpec, output: &MeasuredOutput) -> (Status, Vec<Finding>) 
                 )
             } else if stdout.contains("Батарея не обнаружена") {
                 (
-                    Status::Partial,
+                    Status::Complete,
                     vec![code_finding(
                         spec,
                         "unavailable",
@@ -386,6 +386,16 @@ fn classify(spec: &StepSpec, output: &MeasuredOutput) -> (Status, Vec<Finding>) 
             };
             let mut findings = Vec::new();
             let mut partial = false;
+            if data["timing"]["status"] != "available" {
+                partial = true;
+                findings.push(code_finding(
+                    spec,
+                    "timing_unavailable",
+                    Severity::Warning,
+                    "Раздел timing недоступен: время загрузки не определено.",
+                    "Проверьте systemd-analyze и повторите проверку.",
+                ));
+            }
             for (key, suffix, message, recommendation) in [
                 (
                     "failed_services",
@@ -682,6 +692,9 @@ mod tests {
         let (status, findings) = classify(&spec, &output("", "denied", 3));
         assert_eq!(status, Status::Partial);
         assert_eq!(findings[0].code, "sample.partial");
+        let (status, findings) = classify(&spec, &output("", "boom", 4));
+        assert_eq!(status, Status::Error);
+        assert_eq!(findings[0].code, "sample.failed");
         let (status, findings) = classify(&spec, &output("", "boom", 9));
         assert_eq!(status, Status::Error);
         assert_eq!(findings[0].code, "sample.failed");
@@ -704,6 +717,16 @@ mod tests {
         assert_eq!(status, Status::Findings);
         assert_eq!(findings.len(), 1);
         assert_eq!(findings[0].code, "boot.failed_services");
+
+        let data = serde_json::json!({
+            "timing": {"status": "unavailable", "text": ""},
+            "failed_services": {"status": "available", "text": ""},
+            "boot_errors": {"status": "available", "text": ""}
+        });
+        let (status, findings) = classify(&spec, &output(&data.to_string(), "", 0));
+        assert_eq!(status, Status::Partial);
+        assert_eq!(findings[0].code, "boot.timing_unavailable");
+        assert_eq!(findings[0].severity, Severity::Warning);
     }
 
     #[test]
@@ -727,7 +750,7 @@ mod tests {
     }
 
     #[test]
-    fn battery_absence_is_partial_but_not_an_error() {
+    fn battery_absence_is_a_complete_informational_result() {
         let spec = StepSpec {
             id: "battery",
             label: "Батарея",
@@ -736,9 +759,14 @@ mod tests {
         };
         let (status, findings) =
             classify(&spec, &output("Батарея не обнаружена в sysfs.\n", "", 0));
-        assert_eq!(status, Status::Partial);
+        assert_eq!(status, Status::Complete);
         assert_eq!(findings[0].code, "battery.unavailable");
         assert_eq!(findings[0].severity, Severity::Info);
+
+        let (status, findings) = classify(&spec, &output("", "Permission denied", 3));
+        assert_eq!(status, Status::Partial);
+        assert_eq!(findings[0].code, "battery.unavailable");
+        assert_eq!(findings[0].severity, Severity::Warning);
     }
 
     #[test]
